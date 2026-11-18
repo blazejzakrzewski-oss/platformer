@@ -1,3 +1,4 @@
+
 import math
 import random
 import sys
@@ -9,7 +10,7 @@ pygame.init()
 # Window setup
 WIDTH, HEIGHT = 800, 600
 screen = pygame.display.set_mode((WIDTH, HEIGHT))
-pygame.display.set_caption("Platformer - JoJo Stand Coins")
+pygame.display.set_caption("Stand Coins")
 clock = pygame.time.Clock()
 
 # Colors
