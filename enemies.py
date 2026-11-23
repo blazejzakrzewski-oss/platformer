@@ -4,6 +4,14 @@ import random
 import sys
 import pygame
 
+# Match length – override via command-line arg (e.g. python enemies.py 90)
+MATCH_TIME = 60.0
+if len(sys.argv) > 1:
+    try:
+        MATCH_TIME = float(sys.argv[1])
+    except ValueError:
+        pass
+    
 # Initialize Pygame
 pygame.init()
 
@@ -54,6 +62,9 @@ PLAYER_WIDTH, PLAYER_HEIGHT = 40, 60
 BASE_MOVE_SPEED = 5
 BASE_GRAVITY = 0.6
 BASE_JUMP_STRENGTH = -14
+
+# How long "TIME'S UP!" is shown before returning to the menu (60 FPS → 45 ≈ 0.75s)
+EXIT_DELAY_FRAMES = 45
 
 # Fonts
 font = pygame.font.SysFont("Arial", 28, bold=True)
@@ -114,8 +125,9 @@ def reset_game():
         "on_ground": True,
         "facing": 1,
         "score": 0,
-        "time_left": 60.0,  # 60 seconds match limit
+        "time_left": MATCH_TIME,
         "game_over": False,
+        "game_over_timer": 0,
         "coins": coins,
         "stand_coin": stand_coin,
         "spawn_count": spawn_count,
@@ -338,9 +350,7 @@ while running:
         if event.type == pygame.QUIT:
             running = False
         if event.type == pygame.KEYDOWN:
-            if state["game_over"] and event.key == pygame.K_r:
-                state = reset_game()
-            elif not state["game_over"]:
+            if not state["game_over"]:
                 if event.key in (pygame.K_SPACE, pygame.K_UP, pygame.K_w) and state["on_ground"]:
                     jump = BASE_JUMP_STRENGTH
                     if state["metal_timer"] > 0:
@@ -361,6 +371,7 @@ while running:
             if state["time_left"] <= 0:
                 state["time_left"] = 0
                 state["game_over"] = True
+                state["game_over_timer"] = EXIT_DELAY_FRAMES
 
         # Active transformation modifiers
         move_speed = BASE_MOVE_SPEED
@@ -564,6 +575,11 @@ while running:
                     target.topleft = get_random_pos(24)
             if state["reaper_timer"] == 0:
                 state["reapers"] = []
+    else:
+        # Game over: brief "TIME'S UP!" flash, then hand control back to ui.py
+        state["game_over_timer"] -= 1
+        if state["game_over_timer"] <= 0:
+            running = False
 
     # --- DRAWING ---
     screen.fill(TIME_STOP_BG if state["time_stop_timer"] > 0 else LIGHT_BLUE)
@@ -676,7 +692,7 @@ while running:
         msg_surf = small_font.render(state["status_msg"], True, text_color)
         screen.blit(msg_surf, (WIDTH // 2 - msg_surf.get_width() // 2, 55))
 
-    # Game Over screen
+    # Game Over screen (brief flash before returning to menu)
     if state["game_over"]:
         overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
         overlay.fill((0, 0, 0, 160))
@@ -684,13 +700,14 @@ while running:
 
         go_text = big_font.render("TIME'S UP!", True, GOLD)
         final_score = font.render(f"Final Score: {state['score']}", True, WHITE)
-        restart_text = small_font.render("Press R to play again", True, WHITE)
+        next_text = small_font.render("Returning to menu...", True, WHITE)
 
         screen.blit(go_text, (WIDTH // 2 - go_text.get_width() // 2, HEIGHT // 2 - 80))
         screen.blit(final_score, (WIDTH // 2 - final_score.get_width() // 2, HEIGHT // 2 - 10))
-        screen.blit(restart_text, (WIDTH // 2 - restart_text.get_width() // 2, HEIGHT // 2 + 40))
+        screen.blit(next_text, (WIDTH // 2 - next_text.get_width() // 2, HEIGHT // 2 + 40))
 
     pygame.display.flip()
 
+print(f"FINAL_SCORE:{state['score']}")
 pygame.quit()
 sys.exit()
