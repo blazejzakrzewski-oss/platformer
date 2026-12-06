@@ -1,11 +1,12 @@
 import os
 import sys
 import json
+import math
 import subprocess
 import pygame
 
 # --- Constants ---
-WIDTH, HEIGHT = 800, 600
+WIDTH, HEIGHT = 1024, 720
 
 DARK_BG   = (25, 25, 40)
 WHITE     = (255, 255, 255)
@@ -13,8 +14,16 @@ GOLD      = (255, 215, 0)
 HIGHLIGHT = (255, 255, 150)
 GRAY      = (120, 120, 130)
 
+GREEN        = (34, 139, 34)
+DARK_GREEN   = (24, 105, 24)
+RED          = (220, 20, 60)
+BLACK        = (0, 0, 0)
+ARROW_PURPLE = (90, 30, 140)
+
 GAME_FILE   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "enemies.py")
 SCORES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "highscores.json")
+
+PIXEL_FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pixel.ttf")
 
 TIME_OPTIONS = [90, 60, 30]
 
@@ -27,16 +36,29 @@ small_font = None
 tiny_font = None
 
 
+def load_pixel_font(size, bold=False):
+    """Ładuje pikselową czcionkę; w razie braku pliku – monospace jako fallback."""
+    if os.path.isfile(PIXEL_FONT_PATH):
+        try:
+            f = pygame.font.Font(PIXEL_FONT_PATH, size)
+            if bold:
+                f.set_bold(True)
+            return f
+        except Exception:
+            pass
+    return pygame.font.SysFont("Courier New", size, bold=bold)
+
+
 def init_ui():
     global screen, clock, big_font, font, small_font, tiny_font
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     pygame.display.set_caption("Stand Coins - Menu")
     clock = pygame.time.Clock()
-    big_font   = pygame.font.SysFont("Arial", 60, bold=True)
-    font       = pygame.font.SysFont("Arial", 34, bold=True)
-    small_font = pygame.font.SysFont("Arial", 22, bold=True)
-    tiny_font  = pygame.font.SysFont("Arial", 18)
+    big_font   = load_pixel_font(40, bold=True)
+    font       = load_pixel_font(24, bold=True)
+    small_font = load_pixel_font(16, bold=True)
+    tiny_font  = load_pixel_font(10)
 
 
 # ---------- Highscores ----------
@@ -118,30 +140,89 @@ def get_player_name():
         clock.tick(60)
 
 
-# ---------- Menu ----------
+# ---------- Menu (ANIMOWANE TŁO) ----------
 
 def draw_menu(selected):
     screen.fill(DARK_BG)
+    t = pygame.time.get_ticks() * 0.001     # czas w sekundach
+
+    # --- Tło: obracające się, lewitujące monety ---
+    for i in range(14):
+        cx = (i * 61 + int(t * 35)) % (WIDTH + 120) - 60
+        cy = 50 + (i * 53) % 260
+        cy += int(math.sin(t * 1.5 + i * 1.1) * 14)
+        wob = math.sin(t * 3 + i * 1.3)
+        w = max(3, int(14 * (0.55 + 0.45 * abs(wob))))
+        pygame.draw.ellipse(screen, GOLD, (cx - w // 2, cy - 7, w, 14))
+        pygame.draw.ellipse(screen, (180, 150, 20), (cx - w // 2, cy - 7, w, 14), 1)
+        if w > 7:
+            pygame.draw.ellipse(screen, HIGHLIGHT,
+                                (cx - w // 4, cy - 5, max(2, w // 3), 4))
+
+    # --- Lewitujące Stand Coins po bokach ---
+    for j, (sx, sy) in enumerate([(70, 250), (WIDTH - 70, 280)]):
+        dy = int(math.sin(t * 2 + j * 1.5) * 10)
+        r = 18
+        pygame.draw.circle(screen, ARROW_PURPLE, (sx, sy + dy), r)
+        pygame.draw.circle(screen, GOLD,         (sx, sy + dy), r, 3)
+        q = small_font.render("?", True, GOLD)
+        screen.blit(q, (sx - q.get_width() // 2, sy + dy - q.get_height() // 2))
+
+    # --- Pasek ziemi ---
+    ground_y = HEIGHT - 48
+    pygame.draw.rect(screen, DARK_GREEN, (0, ground_y, WIDTH, 48))
+    pygame.draw.rect(screen, GREEN,      (0, ground_y, WIDTH, 6))
+
+    # --- Spacerujący bohater ---
+    span = WIDTH + 120
+    walk = (t * 130) % span
+    if int(t * 0.45) % 2 == 0:              # w prawo
+        px, facing = int(walk) - 60, 1
+    else:                                    # w lewo
+        px, facing = WIDTH - int(walk) + 60, -1
+    px = max(10, min(WIDTH - 40, px))
+
+    bob = int(abs(math.sin(t * 10)) * 3)
+    py  = ground_y - 44 - bob
+    pygame.draw.rect(screen, RED, (px, py, 30, 44))
+    ex = px + 15 + facing * 5
+    pygame.draw.circle(screen, WHITE, (ex, py + 14), 5)
+    pygame.draw.circle(screen, BLACK, (ex + facing * 2, py + 14), 2)
+
+    # --- Tytuł z pulsem ---
+    pulse = 1.0 + 0.035 * math.sin(t * 2.8)
     title = big_font.render("STAND COINS", True, GOLD)
-    screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 90))
+    tw, th = int(title.get_width() * pulse), int(title.get_height() * pulse)
+    title_s = pygame.transform.scale(title, (tw, th))
+    screen.blit(title_s, (WIDTH // 2 - tw // 2, 55))
+
     subtitle = small_font.render("Collect coins. Unleash your Stand.", True, WHITE)
     screen.blit(subtitle, (WIDTH // 2 - subtitle.get_width() // 2, 170))
 
+    # --- Opcje menu ---
     options = ["Start Game", "How to play", "Exit"]
     for i, opt in enumerate(options):
-        y = 290 + i * 65
+        y = 290 + i * 62
         color = HIGHLIGHT if i == selected else WHITE
         txt = font.render(opt, True, color)
         x = WIDTH // 2 - txt.get_width() // 2
         if i == selected:
-            bar = pygame.Rect(x - 40, y + 2, txt.get_width() + 80, txt.get_height() + 6)
+            bar = pygame.Rect(x - 40, y - 4, txt.get_width() + 80,
+                      txt.get_height() + 8)
             pygame.draw.rect(screen, HIGHLIGHT, bar, 2, border_radius=8)
             arrow = font.render(">", True, GOLD)
             screen.blit(arrow, (x - 35, y))
         screen.blit(txt, (x, y))
 
+    # --- Hint z półprzezroczystym tłem (żeby był czytelny nad ziemią) ---
     hint = small_font.render("UP/DOWN to select   -   ENTER to confirm", True, WHITE)
-    screen.blit(hint, (WIDTH // 2 - hint.get_width() // 2, HEIGHT - 50))
+    hx = WIDTH // 2 - hint.get_width() // 2
+    hy = HEIGHT - 30
+    bg = pygame.Surface((hint.get_width() + 16, hint.get_height() + 6),
+                        pygame.SRCALPHA)
+    bg.fill((0, 0, 0, 150))
+    screen.blit(bg, (hx - 8, hy - 3))
+    screen.blit(hint, (hx, hy))
 
 
 # ---------- Time select ----------
@@ -179,7 +260,10 @@ def select_time():
             best_surf = small_font.render(best_str, True, GRAY)
 
             if i == selected:
-                bar = pygame.Rect(x - 60, y, txt.get_width() + 120, txt.get_height() + 30)
+
+                top = y - 6
+                bottom = y + 42 + best_surf.get_height() + 6
+                bar = pygame.Rect(x - 60, top, txt.get_width() + 120, bottom - top)
                 pygame.draw.rect(screen, HIGHLIGHT, bar, 2, border_radius=8)
                 arrow = font.render(">", True, GOLD)
                 screen.blit(arrow, (x - 50, y))
@@ -228,7 +312,7 @@ def show_how_to_play():
     view_h = view_bottom - view_top
     scroll = 0
 
-    # Pre-render lines
+    # Pre-render lines (text uses tiny_font at size 10 – mieści się w 800px)
     rendered = []
     for kind, text in content:
         if kind == "header":
@@ -409,7 +493,6 @@ def main():
     running = True
 
     while running:
-        # ---- Main menu ----
         selected = 0
         action = None
         while action is None:
@@ -436,34 +519,30 @@ def main():
         if not running:
             break
 
-        if action == 1:   # How to play
+        if action == 1:
             if show_how_to_play() == "quit":
                 running = False
                 break
             continue
-        if action == 2:   # Exit
+        if action == 2:
             break
-        if action != 0:   # safety
+        if action != 0:
             continue
 
-        # ---- Time selection ----
         match_time = select_time()
         if match_time is None:
             continue
 
-        # ---- Name input ----
         name = get_player_name()
         if name is None:
             continue
 
-        # ---- Session loop: play -> continue/give up ----
         rounds_played = 0
         best_score = 0
 
         while True:
             score = run_game(match_time)
             if score is None:
-                # game failed to launch or crashed - bail to menu
                 break
             rounds_played += 1
             best_score = max(best_score, score)
@@ -471,15 +550,12 @@ def main():
             choice = show_continue_or_giveup(score, best_score, rounds_played)
             if choice == "giveup":
                 break
-            # "To be continued..." -> loop back and play again
 
-        # ---- Save & show leaderboard ----
         if best_score > 0:
             records = add_score(match_time, name, best_score)
             new_entry = {"name": name, "score": best_score}
             show_leaderboard(match_time, records, new_entry=new_entry)
         else:
-            # nothing scored / crashed – skip leaderboard
             continue
 
     pygame.quit()
