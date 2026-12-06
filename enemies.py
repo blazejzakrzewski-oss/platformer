@@ -6,8 +6,23 @@ import array
 import random
 import pygame
 
+PIXEL_FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pixel.ttf")
+
+
+def load_pixel_font(size, bold=False):
+    """Ładuje pikselową czcionkę; w razie braku pliku – monospace jako fallback."""
+    if os.path.isfile(PIXEL_FONT_PATH):
+        try:
+            f = pygame.font.Font(PIXEL_FONT_PATH, size)
+            if bold:
+                f.set_bold(True)
+            return f
+        except Exception:
+            pass
+    return pygame.font.SysFont("Courier New", size, bold=bold)
+
 # --- Constants ---
-WIDTH, HEIGHT = 800, 600
+WIDTH, HEIGHT = 1024, 720
 
 DARK_BG   = (25, 25, 40)
 WHITE     = (255, 255, 255)
@@ -433,13 +448,50 @@ def init_ui():
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
     pygame.display.set_caption("Stand Coins - Complete Edition")
     clock = pygame.time.Clock()
-    big_font   = pygame.font.SysFont("Arial", 52, bold=True)
-    font       = pygame.font.SysFont("Arial", 28, bold=True)
-    small_font = pygame.font.SysFont("Arial", 18, bold=True)
-    tiny_font  = pygame.font.SysFont("Arial", 15)
-    hud_font   = pygame.font.SysFont("Arial", 21, bold=True)
-    sfx_font   = pygame.font.SysFont("Arial", 14, bold=True)
+    big_font   = load_pixel_font(34, bold=True)
+    font       = load_pixel_font(20, bold=True)
+    small_font = load_pixel_font(13, bold=True)
+    tiny_font  = load_pixel_font(10)
+    hud_font   = load_pixel_font(15, bold=True)
+    sfx_font   = load_pixel_font(10, bold=True)
 
+def draw_animated_menu_bg(surface, t):
+    """Animowane tło menu: monety, ziemia, spacerujący bohater."""
+    W, H = surface.get_width(), surface.get_height()
+
+    # Obracające się, lewitujące monety
+    for i in range(14):
+        cx = (i * 61 + int(t * 35)) % (W + 120) - 60
+        cy = 50 + (i * 53) % (H // 2)
+        cy += int(math.sin(t * 1.5 + i * 1.1) * 14)
+        wob = math.sin(t * 3 + i * 1.3)
+        w = max(3, int(14 * (0.55 + 0.45 * abs(wob))))
+        pygame.draw.ellipse(surface, GOLD, (cx - w // 2, cy - 7, w, 14))
+        pygame.draw.ellipse(surface, (180, 150, 20), (cx - w // 2, cy - 7, w, 14), 1)
+        if w > 7:
+            pygame.draw.ellipse(surface, HIGHLIGHT,
+                                (cx - w // 4, cy - 5, max(2, w // 3), 4))
+
+    # Pasek ziemi
+    ground_y = H - 48
+    pygame.draw.rect(surface, DARK_GREEN, (0, ground_y, W, 48))
+    pygame.draw.rect(surface, GREEN,      (0, ground_y, W, 6))
+
+    # Spacerujący bohater
+    span = W + 120
+    walk = (t * 130) % span
+    if int(t * 0.45) % 2 == 0:
+        px, facing = int(walk) - 60, 1
+    else:
+        px, facing = W - int(walk) + 60, -1
+    px = max(10, min(W - 40, px))
+
+    bob = int(abs(math.sin(t * 10)) * 3)
+    py  = ground_y - 44 - bob
+    pygame.draw.rect(surface, RED, (px, py, 30, 44))
+    ex = px + 15 + facing * 5
+    pygame.draw.circle(surface, WHITE, (ex, py + 14), 5)
+    pygame.draw.circle(surface, BLACK, (ex + facing * 2, py + 14), 2)
 
 # ---------- Highscores ----------
 
@@ -526,6 +578,21 @@ def add_points(state, base_pts):
 def add_float_text(state, x, y, text, color=WHITE):
     state["floating_texts"].append({"x": float(x), "y": float(y), "text": text, "color": color, "timer": 42})
 
+def blit_text_bg(surface, font_obj, text, pos, color=WHITE,
+                 bg=(0, 0, 0, 155), pad=4, center=False):
+    """Rysuje napis z półprzezroczystym tłem (czytelność na każdej scenie)."""
+    surf = font_obj.render(text, True, color)
+    x, y = pos
+    if center:
+        x -= surf.get_width() // 2
+    bg_surf = pygame.Surface(
+        (surf.get_width() + pad * 2, surf.get_height() + pad * 2),
+        pygame.SRCALPHA,
+    )
+    bg_surf.fill(bg)
+    surface.blit(bg_surf, (x - pad, y - pad))
+    surface.blit(surf, (x, y))
+    return surf.get_rect(topleft=(x, y))
 
 def add_shake(state, intensity, duration=10):
     state["shake_mag"] = max(state["shake_mag"], intensity)
@@ -1768,7 +1835,7 @@ def show_pause_menu():
             txt = font.render(opt, True, HIGHLIGHT if i == selected else WHITE)
             x = WIDTH // 2 - txt.get_width() // 2
             if i == selected:
-                pygame.draw.rect(screen, HIGHLIGHT, (x - 40, y, txt.get_width() + 80, txt.get_height() + 8), 2, border_radius=8)
+                pygame.draw.rect(screen, HIGHLIGHT, (x - 40, y, txt.get_width() + 80, txt.get_height() + 10), 2, border_radius=8)
                 screen.blit(font.render(">", True, GOLD), (x - 35, y + 2))
             screen.blit(txt, (x, y + 2))
         hint = small_font.render("ESC / P to resume   -   ENTER to confirm", True, WHITE)
@@ -2818,8 +2885,9 @@ def run_game(match_time, partner_id):
         for ft in state["floating_texts"][:]:
             ft["y"] -= 1.0
             ft["timer"] -= 1
-            surf = sfx_font.render(ft["text"], True, ft["color"])
-            screen.blit(surf, (int(ft["x"] - cam_x) - surf.get_width() // 2 + ox, int(ft["y"]) + oy))
+            blit_text_bg(screen, small_font, ft["text"],
+                 (int(ft["x"] - cam_x), int(ft["y"])),
+                 color=ft["color"], pad=3)
             if ft["timer"] <= 0:
                 state["floating_texts"].remove(ft)
 
@@ -2889,8 +2957,9 @@ def run_game(match_time, partner_id):
 
         if state["status_timer"] > 0:
             state["status_timer"] -= 1
-            msg_surf = small_font.render(state["status_msg"], True, text_color)
-            screen.blit(msg_surf, (WIDTH // 2 - msg_surf.get_width() // 2, 92))
+            blit_text_bg(screen, small_font, state["status_msg"],
+                 (WIDTH // 2, HEIGHT - 36),
+                 color=WHITE, bg=(0, 0, 0, 175), pad=6, center=True)
 
         if state["game_over"]:
             overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
@@ -2978,6 +3047,7 @@ def get_player_name():
 
 def draw_menu(selected):
     screen.fill(DARK_BG)
+    draw_animated_menu_bg(screen, pygame.time.get_ticks() * 0.001)
     title = big_font.render("STAND COINS", True, GOLD)
     screen.blit(title, (WIDTH // 2 - title.get_width() // 2, 90))
     subtitle = small_font.render("Stardust Crusaders Combat Edition", True, WHITE)
@@ -2988,7 +3058,7 @@ def draw_menu(selected):
         txt = font.render(opt, True, HIGHLIGHT if i == selected else WHITE)
         x = WIDTH // 2 - txt.get_width() // 2
         if i == selected:
-            pygame.draw.rect(screen, HIGHLIGHT, (x - 40, y + 2, txt.get_width() + 80, txt.get_height() + 6), 2, border_radius=8)
+            pygame.draw.rect(screen, HIGHLIGHT, (x - 40, y + 2, txt.get_width() + 80, txt.get_height() + 10), 2, border_radius=8)
             screen.blit(font.render(">", True, GOLD), (x - 35, y))
         screen.blit(txt, (x, y))
     hint = small_font.render("UP/DOWN to select   -   ENTER to confirm", True, WHITE)
@@ -3023,7 +3093,7 @@ def select_time():
             best = scores.get(str(t), [])
             best_surf = small_font.render(f"Best: {best[0]['name']} - {best[0]['score']}" if best else "No records yet", True, GRAY)
             if i == selected:
-                pygame.draw.rect(screen, HIGHLIGHT, (x - 60, y, txt.get_width() + 120, txt.get_height() + 30), 2, border_radius=8)
+                pygame.draw.rect(screen, HIGHLIGHT, (x - 60, y, txt.get_width() + 120, txt.get_height() + 40), 2, border_radius=8)
                 screen.blit(font.render(">", True, GOLD), (x - 50, y))
             screen.blit(txt, (x, y))
             screen.blit(best_surf, (WIDTH // 2 - best_surf.get_width() // 2, y + 40))
@@ -3113,7 +3183,7 @@ def show_continue_or_giveup(round_score, best_score, rounds_played):
             txt = font.render(opt, True, HIGHLIGHT if i == selected else WHITE)
             x = WIDTH // 2 - txt.get_width() // 2
             if i == selected:
-                pygame.draw.rect(screen, HIGHLIGHT, (x - 40, y, txt.get_width() + 80, txt.get_height() + 10), 2, border_radius=8)
+                pygame.draw.rect(screen, HIGHLIGHT, (x - 40, y, txt.get_width() + 80, txt.get_height() + 12), 2, border_radius=8)
                 screen.blit(font.render(">", True, GOLD), (x - 35, y + 5))
             screen.blit(txt, (x, y + 5))
         pygame.display.flip()
