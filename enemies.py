@@ -454,6 +454,7 @@ def init_ui():
     tiny_font  = load_pixel_font(10)
     hud_font   = load_pixel_font(15, bold=True)
     sfx_font   = load_pixel_font(10, bold=True)
+    _ensure_world_theme()   # Hintergruende einmal vorrendern (kein Ruckler im Spiel)
 
 
 # ---------- Game Helpers ----------
@@ -1053,6 +1054,488 @@ def activate_stored_stand(state):
         trigger_status(state, "KILLER QUEEN [Q]: First Bomb thrown!")
 
 
+# ---------- JoJo World Theme: Hintergrund / Boden / Plattformen ----------
+# Rein visuell! Hitboxen, Physik, Gegner und Charakter-Design bleiben unveraendert.
+# Alles wird einmal vorgerendert und danach nur noch geblittet -> kein FPS-Verlust.
+
+THEME_DAY    = "day"      # Kairo im Abendrot (normales Level)
+THEME_STOP   = "stop"     # THE WORLD: Zeit steht still (gruen/gold, Uhr statt Sonne)
+THEME_MIRROR = "mirror"   # Man in the Mirror: zersplitterte Spiegelwelt
+
+LAYER_W       = 1600      # Kachelbreite der Parallax-Ebenen (> WIDTH -> nahtlos wiederholbar)
+GROUND_TILE_W = 128
+
+_DAY_PAL = {
+    "sky": [(0.00, (52, 20, 112)), (0.30, (98, 34, 152)), (0.55, (186, 44, 142)),
+            (0.74, (255, 96, 120)), (0.88, (255, 140, 96)), (1.00, (255, 196, 120))],
+    "star": (255, 240, 215),
+    "sun": (255, 238, 160), "sun_in": (255, 250, 214), "sun_halo": (255, 170, 130),
+    "ray": (255, 200, 160, 22),
+    "far": (128, 50, 138), "far_lit": (152, 64, 144), "far_line": (168, 84, 154),
+    "mid": (94, 34, 122), "mid_win": (255, 214, 90),
+    "near": (64, 24, 100),
+    "cloud": (255, 134, 146), "cloud_hi": (255, 192, 168),
+    "g_lip": (255, 206, 70), "g_lip_dk": (196, 132, 40), "g_out": (36, 12, 60),
+    "brick": (196, 138, 86), "brick_hi": (226, 172, 112), "brick_lo": (140, 90, 70),
+    "glyph": (118, 68, 76), "frieze": (232, 186, 122),
+    "p_body": (36, 168, 184), "p_hi": (126, 230, 236), "p_seam": (22, 108, 134),
+    "p_under": (14, 70, 100), "p_trim": (255, 208, 72), "p_key": (255, 232, 140),
+    "p_out": (18, 8, 44),
+    "m_tile": (62, 38, 92), "m_hi": (86, 58, 124), "m_line": (176, 190, 230),
+    "menace": (255, 214, 232),
+}
+_THEME_PAL = {
+    THEME_DAY: _DAY_PAL,
+    THEME_STOP: {**_DAY_PAL,
+        "sky": [(0.00, (20, 72, 80)), (0.30, (24, 110, 100)), (0.55, (60, 160, 104)),
+                (0.74, (130, 200, 96)), (0.88, (214, 214, 88)), (1.00, (250, 240, 150))],
+        "star": (220, 255, 232),
+        "sun": (246, 242, 205), "sun_in": (255, 252, 230), "sun_halo": (140, 236, 140),
+        "ray": (210, 255, 200, 20),
+        "far": (62, 132, 102), "far_lit": (80, 152, 112), "far_line": (104, 176, 128),
+        "mid": (38, 100, 84), "mid_win": (255, 232, 110),
+        "near": (24, 74, 70),
+        "cloud": (170, 214, 124), "cloud_hi": (222, 238, 156),
+        "g_out": (8, 30, 34),
+        "brick": (122, 152, 112), "brick_hi": (152, 184, 134), "brick_lo": (80, 112, 88),
+        "glyph": (60, 96, 74), "frieze": (170, 198, 142),
+        "p_body": (200, 152, 60), "p_hi": (246, 208, 104), "p_seam": (138, 94, 36),
+        "p_under": (86, 58, 24), "p_trim": (255, 242, 156), "p_key": (255, 252, 210),
+        "p_out": (24, 20, 10),
+        "menace": (236, 255, 176),
+    },
+    THEME_MIRROR: {**_DAY_PAL,
+        "sky": [(0.00, (30, 14, 64)), (0.40, (44, 20, 84)), (0.75, (66, 30, 106)), (1.00, (98, 50, 140))],
+        "star": (206, 196, 255),
+        "sun": (190, 205, 245), "sun_in": (222, 232, 255), "sun_halo": (150, 130, 230),
+        "ray": (190, 170, 255, 16),
+    },
+}
+
+_THEME_CACHE = {}
+_PLAT_CACHE = {}
+
+
+def _fast(surf, alpha=False):
+    try:
+        return surf.convert_alpha() if alpha else surf.convert()
+    except pygame.error:
+        return surf
+
+
+def _lerp_col(a, b, t):
+    return (int(a[0] + (b[0] - a[0]) * t), int(a[1] + (b[1] - a[1]) * t), int(a[2] + (b[2] - a[2]) * t))
+
+
+def _sky_color(stops, t):
+    for i in range(len(stops) - 1):
+        p0, c0 = stops[i]
+        p1, c1 = stops[i + 1]
+        if t <= p1:
+            k = 0.0 if p1 <= p0 else (t - p0) / (p1 - p0)
+            return _lerp_col(c0, c1, max(0.0, min(1.0, k)))
+    return stops[-1][1]
+
+
+def _menace_font(size):
+    """Katakana 'ゴ' (GOGOGO) wenn das System ein passendes Font hat, sonst 'GO' mit Pixel-Font."""
+    names = ("msgothic,meiryo,yugothic,notosanscjkjp,notosansjp,notosanscjk,hiraginosans,"
+             "hiraginokakugothicpro,takao,ipagothic,ipaexgothic,unifont,arialunicodems")
+    try:
+        f = pygame.font.SysFont(names, size, bold=True)
+        m = f.metrics("\u30b4")
+        if m and m[0] is not None:
+            return f, "\u30b4"
+    except Exception:
+        pass
+    return load_pixel_font(size, bold=True), "GO"
+
+
+# ----- Himmelskoerper -----
+
+def _draw_sun(surf, cx, cy, r, pal):
+    pygame.draw.circle(surf, pal["g_out"], (cx, cy), r + 5)
+    pygame.draw.circle(surf, pal["sun"], (cx, cy), r)
+    pygame.draw.circle(surf, pal["sun_in"], (cx, cy), int(r * 0.72))
+
+
+def _draw_clock(surf, cx, cy, r, pal):
+    """Eingefrorene Uhr (DIO's THE WORLD): Zeiger stehen auf 12."""
+    pygame.draw.circle(surf, pal["g_out"], (cx, cy), r + 6)
+    pygame.draw.circle(surf, pal["g_lip"], (cx, cy), r + 1)
+    pygame.draw.circle(surf, pal["sun"], (cx, cy), r - 7)
+    for i in range(12):
+        a = math.radians(i * 30 - 90)
+        major = (i % 3 == 0)
+        r1, r2 = r - 11, r - (26 if major else 19)
+        pygame.draw.line(surf, pal["g_out"],
+                         (cx + r1 * math.cos(a), cy + r1 * math.sin(a)),
+                         (cx + r2 * math.cos(a), cy + r2 * math.sin(a)), 4 if major else 2)
+    pygame.draw.line(surf, pal["g_out"], (cx, cy), (cx, cy - int(r * 0.66)), 4)
+    a = math.radians(-90 - 12)
+    pygame.draw.line(surf, pal["g_out"], (cx, cy), (cx + r * 0.44 * math.cos(a), cy + r * 0.44 * math.sin(a)), 5)
+    pygame.draw.circle(surf, pal["g_out"], (cx, cy), 6)
+
+
+def _draw_mirror_moon(surf, cx, cy, r, pal):
+    """Riesiger gesprungener Spiegel."""
+    pygame.draw.circle(surf, pal["g_out"], (cx, cy), r + 5)
+    pygame.draw.circle(surf, pal["sun"], (cx, cy), r)
+    pygame.draw.circle(surf, pal["sun_in"], (cx, cy), int(r * 0.80))
+    rnd = random.Random(21)
+    ix, iy = cx - 14, cy + 10
+    for i in range(9):
+        a = math.radians(i * 40 + rnd.randint(-10, 10))
+        ln = rnd.randint(30, 60)
+        mid = (ix + math.cos(a) * ln * 0.5 + rnd.randint(-4, 4), iy + math.sin(a) * ln * 0.5 + rnd.randint(-4, 4))
+        end = (ix + math.cos(a) * ln, iy + math.sin(a) * ln)
+        pygame.draw.line(surf, (60, 34, 100), (ix, iy), mid, 2)
+        pygame.draw.line(surf, (60, 34, 100), mid, end, 2)
+
+
+# ----- Himmel -----
+
+def _build_sky(pal, mode):
+    h = GROUND_Y + 20
+    surf = pygame.Surface((WIDTH, h))
+    band = 12                                    # Farbbaender statt weichem Verlauf = Poster-Look
+    for y in range(0, h, band):
+        pygame.draw.rect(surf, _sky_color(pal["sky"], min(1.0, (y + band / 2) / h)), (0, y, WIDTH, band))
+    rnd = random.Random(7)
+    for _ in range(80):
+        x = rnd.randint(0, WIDTH - 1)
+        y = rnd.randint(0, int(h * 0.45))
+        pygame.draw.circle(surf, pal["star"], (x, y), 2 if rnd.random() < 0.15 else 1)
+
+    sx, sy = int(WIDTH * 0.72), int(GROUND_Y * 0.40)
+    rays = pygame.Surface((WIDTH, h), pygame.SRCALPHA)      # Strahlenkranz / "Aura"
+    far = 1500
+    for i in range(18):
+        a0, a1 = math.radians(i * 20), math.radians(i * 20 + 9)
+        pygame.draw.polygon(rays, pal["ray"], [
+            (sx, sy),
+            (sx + far * math.cos(a0), sy + far * math.sin(a0)),
+            (sx + far * math.cos(a1), sy + far * math.sin(a1))])
+    surf.blit(rays, (0, 0))
+
+    base = _sky_color(pal["sky"], sy / h)
+    for r, k in ((176, 0.10), (140, 0.20), (110, 0.34)):
+        pygame.draw.circle(surf, _lerp_col(base, pal["sun_halo"], k), (sx, sy), r)
+    if mode == THEME_STOP:
+        _draw_clock(surf, sx, sy, 84, pal)
+    elif mode == THEME_MIRROR:
+        _draw_mirror_moon(surf, sx, sy, 84, pal)
+    else:
+        _draw_sun(surf, sx, sy, 80, pal)
+    return _fast(surf)
+
+
+def _build_menace(pal):
+    """Manga-typisches 'GOGOGO' in zwei Spalten am Bildrand (zittert leicht)."""
+    f, glyph = _menace_font(46)
+    one = f.render(glyph, True, pal["menace"])
+    gw, gh = one.get_size()
+    step = max(10, gh - 8)
+    out = []
+    for side, y in ((-1, 150), (1, 170)):
+        stack = pygame.Surface((gw + 14, step * 3 + 8), pygame.SRCALPHA)
+        for i in range(3):
+            stack.blit(one, (4 + (i % 2) * 6, 2 + i * step))
+        stack = pygame.transform.rotate(stack, 9 * -side)
+        stack.fill((255, 255, 255, 70), special_flags=pygame.BLEND_RGBA_MULT)
+        x = 8 if side < 0 else WIDTH - stack.get_width() - 8
+        out.append((stack, (x, y)))
+    return out
+
+
+# ----- Parallax-Ebenen -----
+
+def _draw_palm(s, x, base, h, col, lean, trunk=6):
+    top = (x + lean, base - h)
+    pygame.draw.line(s, col, (x, base), top, trunk)
+    for ang in (-165, -135, -105, -75, -45, -15):
+        a = math.radians(ang)
+        mid = (top[0] + math.cos(a) * 26, top[1] + math.sin(a) * 18 - 6)
+        end = (top[0] + math.cos(a) * 54, top[1] + math.sin(a) * 26 + 14)
+        pygame.draw.line(s, col, top, mid, 4)
+        pygame.draw.line(s, col, mid, end, 3)
+
+
+def _build_far_layer(pal, seed):
+    """Pyramiden (hell/dunkel zweigeteilt, mit Steinlagen)."""
+    rnd = random.Random(seed)
+    lh = 300
+    s = pygame.Surface((LAYER_W, lh), pygame.SRCALPHA)
+    base = lh
+    for cx in (190, 590, 1010, 1400):
+        w = rnd.randint(300, 400)
+        h = min(lh - 4, int(w * rnd.uniform(0.56, 0.66)))
+        apex = (cx, base - h)
+        pygame.draw.polygon(s, pal["far_lit"], [apex, (cx - w // 2, base), (cx, base)])
+        pygame.draw.polygon(s, pal["far"], [apex, (cx + w // 2, base), (cx, base)])
+        for k in range(1, 6):
+            f = k / 6.0
+            y = base - int(h * f)
+            half = int(w / 2 * (1 - f))
+            pygame.draw.line(s, pal["far_line"], (cx - half, y), (cx, y), 1)
+    return _fast(s, True)
+
+
+def _build_mid_layer(pal, seed):
+    """Kairo-Skyline: Haeuser, Minarette, Palmen und eine Villa mit Uhrenturm (DIO-Anwesen-Vibes)."""
+    rnd = random.Random(seed)
+    lh = 320
+    s = pygame.Surface((LAYER_W, lh), pygame.SRCALPHA)
+    base = lh
+    col, win = pal["mid"], pal["mid_win"]
+
+    x = 0
+    while x < LAYER_W:                                   # Haeuserblock-Reihe
+        w, h = rnd.randint(46, 100), rnd.randint(34, 84)
+        pygame.draw.rect(s, col, (x, base - h, w, h))
+        if rnd.random() < 0.5:
+            pygame.draw.rect(s, col, (x + 8, base - h - 10, w // 2, 10))
+        for _ in range(rnd.randint(0, 2)):
+            wx = x + rnd.randint(6, max(7, w - 12))
+            wy = base - h + rnd.randint(8, max(9, h - 14))
+            pygame.draw.rect(s, win, (wx, wy, 5, 8))
+        x += w + rnd.randint(0, 6)
+
+    mx = 150                                             # Villa
+    pygame.draw.rect(s, col, (mx, base - 128, 340, 128))
+    for i in range(0, 340, 22):
+        pygame.draw.rect(s, col, (mx + i, base - 140, 14, 12))
+    for tx, th in ((mx - 20, 190), (mx + 308, 170)):     # Seitentuerme mit Spitzdach
+        pygame.draw.rect(s, col, (tx, base - th, 52, th))
+        pygame.draw.polygon(s, col, [(tx - 6, base - th), (tx + 58, base - th), (tx + 26, base - th - 44)])
+    ctx = mx + 135                                       # Mittelturm mit Kuppel + Uhr
+    pygame.draw.rect(s, col, (ctx, base - 226, 70, 226))
+    pygame.draw.circle(s, col, (ctx + 35, base - 226), 35)
+    pygame.draw.line(s, col, (ctx + 35, base - 258), (ctx + 35, base - 284), 3)
+    cc = (ctx + 35, base - 190)
+    pygame.draw.circle(s, win, cc, 17)
+    pygame.draw.circle(s, col, cc, 13)
+    pygame.draw.line(s, win, cc, (cc[0], cc[1] - 10), 2)
+    pygame.draw.line(s, win, cc, (cc[0] + 6, cc[1] + 2), 2)
+    for row_y in (base - 104, base - 64):                # gotische Bogenfenster
+        for i in range(8):
+            wx = mx + 22 + i * 40
+            if ctx - 6 < wx < ctx + 70:
+                continue
+            pygame.draw.rect(s, win, (wx, row_y, 12, 22))
+            pygame.draw.circle(s, win, (wx + 6, row_y), 6)
+
+    for mxm in (720, 1010, 1300):                        # Minarette
+        h = rnd.randint(150, 200)
+        pygame.draw.rect(s, col, (mxm, base - h, 20, h))
+        pygame.draw.rect(s, col, (mxm - 6, base - h + 36, 32, 6))
+        pygame.draw.circle(s, col, (mxm + 10, base - h), 14)
+        pygame.draw.line(s, col, (mxm + 10, base - h - 12), (mxm + 10, base - h - 34), 3)
+        pygame.draw.circle(s, win, (mxm + 10, base - h + 18), 3)
+
+    for px, ph, lean in ((620, 130, 10), (880, 150, -12), (1150, 120, 8), (1520, 140, -8)):
+        _draw_palm(s, px, base, ph, col, lean)
+    return _fast(s, True)
+
+
+def _build_near_layer(pal, seed):
+    """Vordergrund: Saeulen, Obelisken, Palmen (dunkel, viel Abstand -> stoert das Gameplay nicht)."""
+    lh = 230
+    s = pygame.Surface((LAYER_W, lh), pygame.SRCALPHA)
+    base = lh
+    col = pal["near"]
+    for kind, x, h in (("col", 140, 190), ("obe", 520, 215), ("col", 900, 170), ("palm", 1190, 190), ("obe", 1420, 200)):
+        if kind == "col":
+            pygame.draw.rect(s, col, (x, base - h + 22, 30, h - 32))
+            pygame.draw.polygon(s, col, [(x - 8, base - h + 22), (x + 38, base - h + 22), (x + 30, base - h), (x, base - h)])
+            pygame.draw.rect(s, col, (x - 6, base - 10, 42, 10))
+        elif kind == "obe":
+            pygame.draw.polygon(s, col, [(x, base), (x + 34, base), (x + 28, base - h + 40), (x + 6, base - h + 40)])
+            pygame.draw.polygon(s, col, [(x + 6, base - h + 40), (x + 28, base - h + 40), (x + 17, base - h)])
+        else:
+            _draw_palm(s, x, base, h, col, 14, trunk=8)
+    return _fast(s, True)
+
+
+def _build_shards(pal, seed, count, size_rng, alpha_rng):
+    """Spiegelscherben fuer die Spiegeldimension (nahtlos gewrappt)."""
+    rnd = random.Random(seed)
+    h = GROUND_Y
+    s = pygame.Surface((LAYER_W, h), pygame.SRCALPHA)
+    for _ in range(count):
+        cx, cy = rnd.randint(0, LAYER_W), rnd.randint(0, h)
+        n = rnd.choice((3, 3, 4))
+        a0 = rnd.uniform(0, math.tau)
+        pts = []
+        for i in range(n):
+            ang = a0 + i * (math.tau / n) + rnd.uniform(-0.4, 0.4)
+            r = rnd.randint(*size_rng)
+            pts.append((cx + math.cos(ang) * r, cy + math.sin(ang) * r * 1.4))
+        a = rnd.randint(*alpha_rng)
+        for dx in (-LAYER_W, 0, LAYER_W):
+            shifted = [(px + dx, py) for px, py in pts]
+            pygame.draw.polygon(s, (170, 150, 235, a), shifted)
+            pygame.draw.polygon(s, (200, 206, 250, min(255, a + 28)), shifted, 1)
+    return _fast(s, True)
+
+
+# ----- Boden -----
+
+def _build_ground_tile(pal, mode):
+    w, h = GROUND_TILE_W, GROUND_HEIGHT + 20
+    t = pygame.Surface((w, h))
+    if mode == THEME_MIRROR:                             # Spiegelfliesen
+        t.fill(pal["m_tile"])
+        pygame.draw.rect(t, (20, 8, 40), (0, 0, w, 3))
+        pygame.draw.rect(t, pal["m_line"], (0, 3, w, 3))
+        for py in (6, 40, 74):
+            for px in (0, 64):
+                pygame.draw.polygon(t, pal["m_hi"], [(px + 8, py + 30), (px + 24, py + 4), (px + 34, py + 4), (px + 18, py + 30)])
+        for px in (0, 64):
+            pygame.draw.line(t, (110, 92, 160), (px, 6), (px, h), 2)
+        for py in (40, 74):
+            pygame.draw.line(t, (110, 92, 160), (0, py), (w, py), 2)
+        return _fast(t)
+
+    t.fill(pal["brick"])
+    pygame.draw.rect(t, pal["g_out"], (0, 0, w, 3))                 # Goldkante wie bei den Plattformen
+    pygame.draw.rect(t, pal["g_lip"], (0, 3, w, 5))
+    pygame.draw.rect(t, pal["g_lip_dk"], (0, 8, w, 2))
+    for c in range(4):                                              # Steinlagen
+        y = 10 + c * 22
+        if c == 1:
+            pygame.draw.rect(t, pal["frieze"], (0, y, w, 22))
+            gl = pal["glyph"]
+            pygame.draw.line(t, gl, (0, y + 17), (w, y + 17), 2)    # Maeander-Fries
+            pygame.draw.line(t, gl, (0, y + 3), (w, y + 3), 2)
+            for x0 in range(0, w, 16):
+                pygame.draw.lines(t, gl, False, [(x0 + 1, y + 17), (x0 + 1, y + 6), (x0 + 11, y + 6),
+                                                 (x0 + 11, y + 13), (x0 + 6, y + 13), (x0 + 6, y + 9)], 2)
+            continue
+        pygame.draw.line(t, pal["brick_hi"], (0, y), (w, y), 1)
+        pygame.draw.line(t, pal["brick_lo"], (0, y + 21), (w, y + 21), 2)
+        for sx in ((0, 64) if c % 2 == 0 else (32, 96)):
+            pygame.draw.line(t, pal["brick_lo"], (sx, y), (sx, y + 21), 2)
+    gl = pal["glyph"]
+    ey = 10 + 2 * 22 + 11                                           # Horus-Auge
+    pygame.draw.ellipse(t, gl, (20, ey - 6, 24, 12), 2)
+    pygame.draw.circle(t, gl, (32, ey), 4)
+    pygame.draw.line(t, gl, (18, ey - 10), (46, ey - 10), 2)
+    pygame.draw.line(t, gl, (24, ey + 5), (20, ey + 12), 2)
+    ax = 96                                                         # Ankh
+    pygame.draw.circle(t, gl, (ax, ey - 7), 5, 2)
+    pygame.draw.line(t, gl, (ax, ey - 2), (ax, ey + 10), 2)
+    pygame.draw.line(t, gl, (ax - 7, ey + 2), (ax + 7, ey + 2), 2)
+    return _fast(t)
+
+
+# ----- Plattformen -----
+
+def _build_platform(w, h, mode):
+    pal = _THEME_PAL.get(mode, _DAY_PAL)
+    drop = 12
+    s = pygame.Surface((w, h + drop), pygame.SRCALPHA)
+    n = max(3, w // 36)                                             # haengende Steinzacken
+    for i in range(n):
+        x0 = int((i + 0.5) * w / n)
+        pygame.draw.polygon(s, pal["p_under"], [(x0 - 8, h - 2), (x0 + 8, h - 2), (x0, h + drop - 2 - (i % 2) * 4)])
+    pygame.draw.rect(s, pal["p_body"], (0, 0, w, h), border_radius=4)
+    for sx in range(28, w - 10, 32):                                # Steinfugen
+        pygame.draw.line(s, pal["p_seam"], (sx, 5), (sx, h - 3), 2)
+    pygame.draw.rect(s, pal["p_under"], (2, h - 5, w - 4, 3))
+    pts = []                                                        # Maeander-Band
+    x = 6
+    while x + 8 < w - 6:
+        pts += [(x, h - 6), (x, 9), (x + 5, 9), (x + 5, h - 6)]
+        x += 10
+    if len(pts) > 1:
+        pygame.draw.lines(s, pal["p_hi"], False, pts, 1)
+    pygame.draw.rect(s, pal["p_trim"], (2, 1, w - 4, 4), border_radius=2)   # Goldkante = begehbare Flaeche
+    pygame.draw.line(s, pal["p_key"], (6, 2), (w - 7, 2), 1)
+    pygame.draw.rect(s, pal["p_out"], (0, 0, w, h), 2, border_radius=4)
+    for cx in (5, w - 6):                                           # Nieten
+        pygame.draw.circle(s, pal["p_trim"], (cx, h // 2 + 2), 2)
+    return _fast(s, True)
+
+
+def draw_world_platform(surface, rect, mode):
+    key = (rect.w, rect.h, mode)
+    surf = _PLAT_CACHE.get(key)
+    if surf is None:
+        surf = _PLAT_CACHE[key] = _build_platform(rect.w, rect.h, mode)
+    surface.blit(surf, (rect.x, rect.y))
+
+
+# ----- Zusammenbau + Zeichnen -----
+
+def _build_theme(mode):
+    pal = _THEME_PAL[mode]
+    th = {"sky": _build_sky(pal, mode), "menace": None, "back": [], "front": [],
+          "ground": _build_ground_tile(pal, mode)}
+    if mode == THEME_MIRROR:
+        th["back"] = [(_build_shards(pal, 11, 24, (90, 200), (18, 40)), 0.10)]
+        th["front"] = [(_build_shards(pal, 23, 34, (40, 110), (20, 46)), 0.26)]
+    else:
+        th["menace"] = _build_menace(pal)
+        th["back"] = [(_build_far_layer(pal, 3), 0.10)]
+        th["front"] = [(_build_mid_layer(pal, 5), 0.26), (_build_near_layer(pal, 9), 0.52)]
+    return th
+
+
+def _ensure_world_theme():
+    if not _THEME_CACHE:
+        for m in (THEME_DAY, THEME_STOP, THEME_MIRROR):
+            _THEME_CACHE[m] = _build_theme(m)
+
+
+def _blit_layer(surface, surf, factor, cam_x):
+    off = -(int(cam_x * factor) % LAYER_W)
+    y = GROUND_Y + 4 - surf.get_height() if surf.get_height() < GROUND_Y else 0
+    surface.blit(surf, (off, y))
+    if off + LAYER_W < WIDTH:
+        surface.blit(surf, (off + LAYER_W, y))
+
+
+def draw_world_background(surface, cam_x, mode):
+    """Himmel + Parallax-Ebenen. Wird anstelle von screen.fill(...) + Wolken aufgerufen."""
+    _ensure_world_theme()
+    th = _THEME_CACHE[mode]
+    pal = _THEME_PAL[mode]
+    t = pygame.time.get_ticks()
+    surface.blit(th["sky"], (0, 0))
+
+    if th["menace"]:
+        for surf, (x, y) in th["menace"]:
+            jx = 0 if mode == THEME_STOP else int(round(math.sin(t * 0.045 + x) * 2))
+            jy = 0 if mode == THEME_STOP else int(round(math.cos(t * 0.060 + y) * 2))
+            surface.blit(surf, (x + jx, y + jy))
+
+    for surf, f in th["back"]:
+        _blit_layer(surface, surf, f, cam_x)
+
+    if mode != THEME_MIRROR:                       # Wolken (in THE WORLD steht die Zeit -> kein Treiben)
+        drift = 0 if mode == THEME_STOP else t * 0.012
+        for i in range(6):
+            cx = (i * 220 - int(cam_x * 0.3) - int(drift)) % (WIDTH + 260) - 130
+            cy = 115 + (i % 3) * 45 + (i % 2) * 18
+            w = 120 + (i * 37) % 70
+            pygame.draw.ellipse(surface, pal["cloud"], (cx, cy, w, 18))
+            pygame.draw.ellipse(surface, pal["cloud_hi"], (cx + 14, cy - 7, int(w * 0.6), 12))
+
+    for surf, f in th["front"]:
+        _blit_layer(surface, surf, f, cam_x)
+
+
+def draw_world_ground(surface, cam_x, mode, ox=0, oy=0):
+    """Boden (gleiche Hoehe/Position wie vorher, nur anderes Aussehen)."""
+    _ensure_world_theme()
+    tile = _THEME_CACHE[mode]["ground"]
+    tw = tile.get_width()
+    start = -(int(cam_x) % tw)
+    for x in range(start - tw, WIDTH + tw, tw):
+        surface.blit(tile, (x + ox, GROUND_Y + oy))
+
+
 # ---------- Game Drawing ----------
 
 def draw_stand_icon(surface, stype, cx, cy, r):
@@ -1114,35 +1597,566 @@ def draw_stand_coin(surface, stand_coin, cam_x, ox, oy):
     draw_stand_icon(surface, stand_coin["type"], cx, cy, r)
 
 
+# ---------- Character Design: Partner-Figuren (Laufen / Springen) + Stands ----------
+# Rein visuell! Hitbox (PLAYER_WIDTH x PLAYER_HEIGHT), Physik und Faehigkeiten bleiben unveraendert.
+# Figuren werden pro Pose einmal vorgerendert (Cache), Stands pro Frame leicht animiert.
+
+CHAR_W, CHAR_H   = 56, 76     # Zeichenflaeche pro Frame (Hitbox 40x60 liegt mittig, Haare/Hut duerfen drueber)
+CHAR_CX, CHAR_FOOT = 28, 70   # Mitte (= rect.centerx) und Fusslinie (= rect.bottom)
+CHAR_OUT = (22, 12, 34)
+_CHAR_CACHE = {}
+
+# (Hauptfarbe, Akzent, hell) des jeweiligen Stands -> ORA-Faeuste, Star Finger
+STAND_FX = {
+    "iggy":      ((222, 184, 110), (176, 134, 70),  (248, 224, 156)),
+    "polnareff": ((205, 215, 232), (96, 140, 225),  (244, 248, 255)),
+    "kakyoin":   ((84, 204, 114),  (255, 150, 190), (176, 255, 196)),
+    "avdol":     ((232, 62, 44),   (255, 206, 70),  (255, 168, 96)),
+    "joseph":    ((152, 72, 212),  (255, 232, 96),  (214, 164, 255)),
+}
+
+
+def stand_fx(pid):
+    return STAND_FX.get(pid, ((138, 43, 226), (255, 215, 0), (210, 170, 255)))
+
+
+# ----- Zeichen-Helfer -----
+
+def _limb(s, col, a, b, w):
+    pygame.draw.line(s, col, (int(a[0]), int(a[1])), (int(b[0]), int(b[1])), w)
+    pygame.draw.circle(s, col, (int(a[0]), int(a[1])), w // 2)
+    pygame.draw.circle(s, col, (int(b[0]), int(b[1])), w // 2)
+
+
+def _leg(s, col, shoe, hip, foot, w=7):
+    hx_, hy_ = hip
+    fx_, fy_ = foot
+    dx, dy = fx_ - hx_, fy_ - hy_
+    d = math.hypot(dx, dy) or 1.0
+    half = 10.5
+    if d < 2 * half - 0.5:                       # Knie knickt nach vorn ein, wenn das Bein angezogen ist
+        bend = math.sqrt(max(0.0, half * half - (d / 2) ** 2))
+        px, py = dy / d, -dx / d
+        if px < 0:
+            px, py = -px, -py
+        kx, ky = hx_ + dx / 2 + px * bend, hy_ + dy / 2 + py * bend
+    else:
+        kx, ky = hx_ + dx / 2, hy_ + dy / 2
+    _limb(s, col, hip, (kx, ky), w)
+    _limb(s, col, (kx, ky), (fx_ + 1, fy_ - 4), w)
+    pygame.draw.ellipse(s, shoe, (int(fx_) - 4, int(fy_) - 6, 12, 6))
+
+
+def _arm(s, col, a, b, w, hand):
+    _limb(s, col, a, b, w)
+    pygame.draw.circle(s, hand, (int(b[0]), int(b[1])), 4)
+
+
+def _eye(s, x, y, big=False):
+    r = 3 if big else 2
+    pygame.draw.circle(s, (255, 255, 255), (x, y), r)
+    pygame.draw.circle(s, (20, 14, 30), (x + 1, y), max(1, r - 1))
+
+
+# ----- Koepfe -----
+
+def _head_iggy(s, hx, hy, st):
+    blk, wht, pink = (38, 34, 44), (244, 244, 248), (240, 150, 170)
+    pygame.draw.polygon(s, blk, [(hx - 8, hy - 5), (hx - 12, hy - 18), (hx - 1, hy - 9)])
+    pygame.draw.polygon(s, blk, [(hx + 1, hy - 9), (hx + 4, hy - 19), (hx + 10, hy - 6)])
+    pygame.draw.polygon(s, pink, [(hx - 8, hy - 8), (hx - 10, hy - 14), (hx - 4, hy - 9)])
+    pygame.draw.polygon(s, pink, [(hx + 3, hy - 11), (hx + 4, hy - 16), (hx + 8, hy - 8)])
+    pygame.draw.circle(s, blk, (hx, hy), 10)
+    pygame.draw.polygon(s, wht, [(hx + 1, hy - 9), (hx + 5, hy - 9), (hx + 6, hy + 1), (hx + 2, hy + 1)])
+    pygame.draw.ellipse(s, wht, (hx + 2, hy, 12, 9))
+    pygame.draw.circle(s, blk, (hx + 12, hy + 2), 3)
+    _eye(s, hx + 3, hy - 3, True)
+    pygame.draw.line(s, blk, (hx + 6, hy + 7), (hx + 12, hy + 6), 1)
+    pygame.draw.rect(s, (220, 50, 60), (hx - 8, hy + 8, 14, 3))            # rotes Halsband
+
+
+def _head_polnareff(s, hx, hy, st):
+    hair, hair2, hair3 = (196, 206, 228), (138, 152, 188), (240, 245, 255)
+    pygame.draw.circle(s, st["skin"], (hx, hy), 9)
+    _eye(s, hx + 4, hy)
+    pygame.draw.line(s, (150, 90, 80), (hx + 4, hy + 5), (hx + 8, hy + 5), 1)
+    pygame.draw.circle(s, (255, 215, 0), (hx - 3, hy + 5), 1)               # Ohrring
+    pygame.draw.line(s, (255, 215, 0), (hx - 3, hy + 3), (hx - 3, hy + 6), 1)
+    # hohe, spitze silberne Pompadour
+    pygame.draw.polygon(s, hair, [(hx - 10, hy + 5), (hx - 11, hy - 6), (hx - 9, hy - 12), (hx - 7, hy - 16), (hx - 3, hy - 13),
+                                  (hx, hy - 18), (hx + 4, hy - 14), (hx + 8, hy - 17), (hx + 10, hy - 8), (hx + 9, hy - 3),
+                                  (hx + 3, hy - 7), (hx - 3, hy - 6), (hx - 6, hy + 2)])
+    pygame.draw.line(s, hair2, (hx - 6, hy - 13), (hx - 7, hy - 6), 2)
+    pygame.draw.line(s, hair3, (hx - 1, hy - 15), (hx - 1, hy - 8), 2)
+    pygame.draw.line(s, hair3, (hx + 5, hy - 13), (hx + 6, hy - 7), 2)
+    pygame.draw.polygon(s, hair, [(hx + 6, hy - 5), (hx + 12, hy + 3), (hx + 7, hy + 1)])   # Seitenlocke
+
+
+def _head_kakyoin(s, hx, hy, st):
+    hair, hair2 = (198, 64, 68), (142, 36, 50)
+    pygame.draw.polygon(s, hair2, [(hx - 10, hy - 6), (hx - 12, hy + 9), (hx - 4, hy + 10), (hx, hy)])
+    pygame.draw.circle(s, st["skin"], (hx, hy), 9)
+    _eye(s, hx + 4, hy)
+    pygame.draw.line(s, (150, 90, 80), (hx + 4, hy + 5), (hx + 8, hy + 5), 1)
+    pygame.draw.polygon(s, hair, [(hx - 10, hy + 1), (hx - 10, hy - 8), (hx - 4, hy - 13), (hx + 5, hy - 13),
+                                  (hx + 10, hy - 7), (hx + 8, hy - 3), (hx + 2, hy - 6), (hx - 3, hy - 4), (hx - 7, hy + 3)])
+    pygame.draw.lines(s, hair, False, [(hx + 3, hy - 11), (hx + 8, hy - 9), (hx + 10, hy - 5), (hx + 8, hy - 3)], 2)   # lange Stirnlocke
+
+
+def _head_avdol(s, hx, hy, st):
+    blk = (30, 22, 24)
+    pygame.draw.circle(s, st["skin"], (hx, hy), 9)
+    _eye(s, hx + 4, hy)
+    pygame.draw.line(s, (80, 40, 30), (hx + 4, hy + 5), (hx + 8, hy + 5), 1)
+    pygame.draw.polygon(s, blk, [(hx - 10, hy + 3), (hx - 10, hy - 6), (hx - 6, hy - 12), (hx + 4, hy - 12),
+                                 (hx + 9, hy - 7), (hx + 9, hy - 4), (hx + 3, hy - 6), (hx - 4, hy - 5), (hx - 7, hy + 2)])
+    for ox_ in (-8, -3, 2, 7):                                              # kleine Locken
+        pygame.draw.circle(s, blk, (hx + ox_, hy - 11), 3)
+    pygame.draw.rect(s, (255, 215, 0), (hx - 10, hy - 8, 20, 3))            # goldenes Stirnband
+    pygame.draw.circle(s, (220, 40, 40), (hx + 6, hy - 7), 2)
+    pygame.draw.circle(s, (255, 215, 0), (hx - 3, hy + 5), 2)               # Ohrring
+
+
+def _head_joseph(s, hx, hy, st):
+    pygame.draw.circle(s, st["skin"], (hx, hy), 9)
+    pygame.draw.polygon(s, (214, 160, 128), [(hx + 8, hy - 1), (hx + 13, hy + 3), (hx + 8, hy + 4)])   # Nase
+    _eye(s, hx + 4, hy - 1)
+    pygame.draw.line(s, (96, 64, 44), (hx + 4, hy + 6), (hx + 9, hy + 6), 2)
+    pygame.draw.polygon(s, (126, 88, 58), [(hx - 10, hy - 3), (hx - 11, hy + 7), (hx - 5, hy + 3), (hx - 4, hy - 3)])
+    pygame.draw.rect(s, (138, 100, 62), (hx - 8, hy - 16, 17, 10), border_radius=3)   # Hut
+    pygame.draw.rect(s, st["band"], (hx - 8, hy - 9, 17, 3))
+    pygame.draw.ellipse(s, (104, 72, 44), (hx - 13, hy - 8, 28, 6))
+
+
+# ----- Torso-Details / Rueckseite -----
+
+def _tx_iggy(s, sx, sh_y, hip_y, st):
+    pygame.draw.ellipse(s, (244, 244, 248), (sx - 6, sh_y + 3, 13, 16))
+
+
+def _tx_polnareff(s, sx, sh_y, hip_y, st):
+    pygame.draw.polygon(s, (70, 100, 200), [(sx - 9, sh_y), (sx - 3, sh_y), (CHAR_CX + 7, hip_y), (CHAR_CX + 2, hip_y)])
+    pygame.draw.rect(s, (70, 100, 200), (CHAR_CX - 8, hip_y - 3, 16, 4))
+    pygame.draw.rect(s, (255, 215, 0), (CHAR_CX + 1, hip_y - 3, 4, 4))
+
+
+def _tx_kakyoin(s, sx, sh_y, hip_y, st):
+    pygame.draw.rect(s, (28, 98, 58), (sx - 6, sh_y - 2, 12, 5))            # Stehkragen
+    for k in range(3):
+        pygame.draw.circle(s, (255, 215, 0), (sx + 2, sh_y + 6 + k * 6), 1)
+    pygame.draw.line(s, (28, 98, 58), (sx + 1, sh_y + 3), (sx + 1, hip_y), 1)
+
+
+def _tx_avdol(s, sx, sh_y, hip_y, st):
+    pygame.draw.lines(s, (255, 215, 0), False,
+                      [(sx - 6, sh_y + 1), (sx - 4, sh_y + 7), (sx, sh_y + 9), (sx + 4, sh_y + 7), (sx + 6, sh_y + 1)], 2)
+    pygame.draw.rect(s, (200, 56, 44), (CHAR_CX - 8, hip_y - 3, 16, 4))
+
+
+def _tx_joseph(s, sx, sh_y, hip_y, st):
+    pygame.draw.line(s, (80, 48, 120), (sx + 1, sh_y + 4), (sx + 1, hip_y), 1)
+    pygame.draw.rect(s, (60, 40, 30), (CHAR_CX - 8, hip_y - 3, 16, 3))
+    pygame.draw.rect(s, (244, 236, 214), (sx - 8, sh_y - 3, 16, 6), border_radius=3)     # Schal
+
+
+def _back_iggy(s, r, st):
+    bob = r["bob"]
+    pygame.draw.lines(s, (38, 34, 44), False, [(CHAR_CX - 7, 48 + bob), (CHAR_CX - 13, 44 + bob), (CHAR_CX - 14, 38 + bob)], 3)
+    pygame.draw.circle(s, (38, 34, 44), (CHAR_CX - 13, 37 + bob), 3)
+
+
+def _back_joseph(s, r, st):
+    sx, bob = CHAR_CX + r["lean"], r["bob"]
+    fl = r["flap"]
+    pygame.draw.polygon(s, (244, 236, 214), [(sx - 6, 27 + bob), (sx - 14, 25 + bob + fl), (sx - 21, 28 + bob + fl),
+                                              (sx - 16, 31 + bob + fl), (sx - 22, 35 + bob + fl), (sx - 12, 35 + bob), (sx - 5, 33 + bob)])
+    pygame.draw.line(s, (200, 190, 168), (sx - 8, 29 + bob), (sx - 17, 30 + bob + fl), 1)
+
+
+def _noop(*a, **k):
+    pass
+
+
+_CHAR_STYLE = {
+    "iggy": dict(skin=(244, 244, 248), top=(38, 34, 44), top2=(24, 22, 30), pants=(38, 34, 44), pants2=(24, 22, 30),
+                 shoe=(244, 244, 248), hand=(244, 244, 248), head=_head_iggy, tx=_tx_iggy, back=_back_iggy, head_dy=4),
+    "polnareff": dict(skin=(240, 208, 184), top=(236, 238, 248), top2=(176, 182, 206), pants=(86, 116, 206), pants2=(58, 84, 160),
+                      shoe=(60, 52, 84), hand=(240, 208, 184), head=_head_polnareff, tx=_tx_polnareff, back=_noop, head_dy=0),
+    "kakyoin": dict(skin=(244, 214, 190), top=(40, 142, 82), top2=(26, 100, 58), pants=(40, 142, 82), pants2=(26, 100, 58),
+                    shoe=(40, 34, 44), hand=(244, 214, 190), head=_head_kakyoin, tx=_tx_kakyoin, back=_noop, head_dy=0),
+    "avdol": dict(skin=(138, 90, 58), top=(240, 234, 220), top2=(184, 176, 160), pants=(150, 56, 44), pants2=(106, 36, 30),
+                  shoe=(50, 36, 34), hand=(138, 90, 58), head=_head_avdol, tx=_tx_avdol, back=_noop, head_dy=0),
+    "joseph": dict(skin=(238, 194, 158), top=(128, 78, 172), top2=(88, 52, 122), pants=(58, 60, 104), pants2=(38, 40, 76),
+                   shoe=(96, 64, 40), hand=(214, 176, 120), band=(150, 90, 200), head=_head_joseph, tx=_tx_joseph, back=_back_joseph, head_dy=0),
+}
+
+
+# ----- Posen -----
+
+def _pose_rig(pose, idx, punch):
+    cx, g = CHAR_CX, CHAR_FOOT
+    r = {"bob": 0, "lean": 0, "flap": 0}
+    if pose == "walk":
+        th = idx * math.pi / 2
+        r["ff"] = (cx + 8 * math.cos(th), g - max(0.0, math.sin(th)) * 5)
+        r["bf"] = (cx - 8 * math.cos(th), g - max(0.0, -math.sin(th)) * 5)
+        sw = 7 * math.cos(th)
+        r["fh"], r["bh"] = (cx + 3 - sw, 47), (cx - 3 + sw, 47)
+        r["bob"] = 1 if idx % 2 == 0 else -1
+        r["flap"] = 3 if idx % 2 == 0 else 6
+    elif pose == "jump":
+        r["ff"], r["bf"] = (cx + 9, g - 13), (cx - 5, g - 4)
+        r["fh"], r["bh"] = (cx + 11, 22), (cx - 9, 27)
+        r["flap"] = 9
+    elif pose == "fall":
+        r["ff"], r["bf"] = (cx + 8, g - 3), (cx - 8, g - 1)
+        r["fh"], r["bh"] = (cx + 14, 38), (cx - 13, 36)
+        r["flap"] = -4
+    elif pose == "dash":
+        r["lean"], r["bob"] = 5, 3
+        r["ff"], r["bf"] = (cx + 15, g - 2), (cx - 12, g - 8)
+        r["fh"], r["bh"] = (cx - 7, 41), (cx - 13, 37)
+        r["flap"] = 10
+    else:                                        # idle (leichtes Atmen)
+        r["bob"] = -1 if idx == 1 else 0
+        r["ff"], r["bf"] = (cx + 4, g), (cx - 4, g)
+        r["fh"], r["bh"] = (cx + 6, 47 + r["bob"]), (cx - 5, 47 + r["bob"])
+        r["flap"] = 1 + idx * 2
+    if punch:
+        r["lean"] = max(r["lean"], 2)
+        r["fh"] = (cx + 22, 33 + r["bob"])
+    return r
+
+
+def _build_char_frame(pid, pose, idx, punch):
+    st = _CHAR_STYLE[pid]
+    r = _pose_rig(pose, idx, punch)
+    s = pygame.Surface((CHAR_W, CHAR_H), pygame.SRCALPHA)
+    bob, lean = r["bob"], r["lean"]
+    sx = CHAR_CX + lean
+    hip_y, sh_y = 50 + bob, 30 + bob
+    st["back"](s, r, st)
+    _arm(s, st["top2"], (sx - 3, sh_y + 2), r["bh"], 6, st["hand"])
+    _leg(s, st["pants2"], st["shoe"], (CHAR_CX - 2, hip_y + 3), r["bf"], 7)
+    pygame.draw.polygon(s, st["top"], [(sx - 9, sh_y), (sx + 9, sh_y), (CHAR_CX + 7, hip_y + 3), (CHAR_CX - 7, hip_y + 3)])
+    pygame.draw.polygon(s, st["top2"], [(sx - 9, sh_y), (sx - 4, sh_y), (CHAR_CX - 3, hip_y + 3), (CHAR_CX - 7, hip_y + 3)])
+    pygame.draw.rect(s, st["pants"], (CHAR_CX - 7, hip_y + 1, 14, 6))
+    _leg(s, st["pants"], st["shoe"], (CHAR_CX + 2, hip_y + 3), r["ff"], 7)
+    st["tx"](s, sx, sh_y, hip_y, st)
+    st["head"](s, sx + 1, 18 + bob + st.get("head_dy", 0), st)
+    _arm(s, st["top"], (sx + 3, sh_y + 2), r["fh"], 6, st["hand"])
+    if pid == "avdol":                                                       # goldene Armreifen
+        for hnd in (r["fh"], r["bh"]):
+            pygame.draw.circle(s, (255, 215, 0), (int(hnd[0]), int(hnd[1]) - 3), 3, 1)
+
+    out = pygame.Surface((CHAR_W, CHAR_H), pygame.SRCALPHA)                  # dunkle Kontur
+    try:
+        sil = pygame.mask.from_surface(s).to_surface(setcolor=CHAR_OUT + (255,), unsetcolor=(0, 0, 0, 0))
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            out.blit(sil, (dx, dy))
+    except (AttributeError, TypeError, pygame.error):
+        pass
+    out.blit(s, (0, 0))
+    return out
+
+
+def _get_char_frame(pid, pose, idx, punch, flip):
+    key = (pid, pose, idx, punch, flip)
+    fr = _CHAR_CACHE.get(key)
+    if fr is None:
+        base = _CHAR_CACHE.get((pid, pose, idx, punch, False))
+        if base is None:
+            base = _CHAR_CACHE[(pid, pose, idx, punch, False)] = _build_char_frame(pid, pose, idx, punch)
+        fr = base if not flip else pygame.transform.flip(base, True, False)
+        _CHAR_CACHE[key] = fr
+    return fr
+
+
+def _char_anim(state):
+    p = state["player"]
+    a = state.get("_char_anim")
+    if a is None:
+        a = state["_char_anim"] = {"px": p.x, "phase": 0.0, "moving": False}
+    dx = abs(p.x - a["px"])
+    a["px"] = p.x
+    a["moving"] = dx > 0.5
+    if a["moving"]:
+        a["phase"] += min(dx, 8) * 0.085
+    return a
+
+
+def draw_partner_character(surface, state, rect):
+    """Zeichnet die gewaehlte Figur in die (verschobene) Spieler-Hitbox. Ersetzt das rote Rechteck."""
+    pid = state["partner"] if state["partner"] in _CHAR_STYLE else "polnareff"
+    a = _char_anim(state)
+    if not state["on_ground"]:
+        pose, idx = ("jump" if state["vel_y"] < 0 else "fall"), 0
+    elif state["dash_timer"] > 0:
+        pose, idx = "dash", 0
+    elif a["moving"]:
+        pose, idx = "walk", int(a["phase"]) % 4
+    else:
+        pose, idx = "idle", (pygame.time.get_ticks() // 420) % 2
+    punch = bool(state["barrage_active"] or state["star_finger_timer"] > 0 or state["heavy_release_timer"] > 0
+                 or state["exec_anim"] is not None)
+    frame = _get_char_frame(pid, pose, idx, punch, state["facing"] < 0)
+
+    if rect.width != PLAYER_WIDTH:                                           # Papier-Form (Enigma): duenn
+        frame = pygame.transform.scale(frame, (max(8, int(CHAR_W * rect.width / PLAYER_WIDTH)), CHAR_H))
+    pos = (rect.centerx - frame.get_width() // 2, rect.bottom - CHAR_FOOT)
+
+    if state["heavy_charging"] or state["heavy_release_timer"] > 0:          # oranges Leuchten (wie vorher der Rahmen)
+        try:
+            glow = pygame.mask.from_surface(frame).to_surface(setcolor=ARMOR_ORANGE + (255,), unsetcolor=(0, 0, 0, 0))
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, 2), (-2, 2), (2, -2)):
+                surface.blit(glow, (pos[0] + dx, pos[1] + dy))
+        except (AttributeError, TypeError, pygame.error):
+            pygame.draw.rect(surface, ARMOR_ORANGE, rect, 3)
+
+    if state["stagger_timer"] > 0:
+        frame = frame.copy()
+        frame.fill((120, 10, 10, 0), special_flags=pygame.BLEND_RGB_ADD)
+    elif state["metal_timer"] > 0:
+        frame = frame.copy()
+        frame.fill((140, 150, 172, 255), special_flags=pygame.BLEND_RGBA_MULT)
+        frame.fill((52, 54, 64, 0), special_flags=pygame.BLEND_RGB_ADD)
+    elif state["paper_timer"] > 0:
+        frame = frame.copy()
+        frame.fill((120, 120, 100, 0), special_flags=pygame.BLEND_RGB_ADD)
+    surface.blit(frame, pos)
+
+
+# ----- Stands (70x80, schauen nach rechts, Mittelpunkt (35,40)) -----
+
+def _vine(s, pts, w0, w1, col, dark):
+    n = len(pts) - 1
+    for i in range(n):
+        (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+        steps = max(1, int(math.hypot(x1 - x0, y1 - y0) / 2))
+        for k in range(steps):
+            t = (i + k / steps) / n
+            w = max(1, int(w0 + (w1 - w0) * t))
+            x, y = x0 + (x1 - x0) * k / steps, y0 + (y1 - y0) * k / steps
+            pygame.draw.circle(s, dark, (int(x), int(y)), w // 2 + 1)
+    for i in range(n):
+        (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+        steps = max(1, int(math.hypot(x1 - x0, y1 - y0) / 2))
+        for k in range(steps):
+            t = (i + k / steps) / n
+            w = max(1, int(w0 + (w1 - w0) * t))
+            x, y = x0 + (x1 - x0) * k / steps, y0 + (y1 - y0) * k / steps
+            pygame.draw.circle(s, col, (int(x), int(y)), max(1, w // 2))
+
+
+def _stand_fool(s, t):
+    """THE FOOL (Iggy): ein Hund aus Sand."""
+    sand, dark, lite = (222, 184, 110), (160, 118, 60), (248, 224, 156)
+    pygame.draw.polygon(s, sand, [(22, 36), (50, 36), (47, 62), (26, 62)])
+    pygame.draw.polygon(s, dark, [(22, 36), (50, 36), (47, 62), (26, 62)], 2)
+    for y in (44, 51, 58):
+        pygame.draw.line(s, dark, (25, y), (48, y), 1)
+    pygame.draw.polygon(s, lite, [(26, 38), (34, 38), (32, 60), (28, 60)])
+    for x in (26, 38):                                                     # Beine
+        pygame.draw.rect(s, sand, (x, 60, 9, 14))
+        pygame.draw.rect(s, dark, (x, 60, 9, 14), 2)
+    pygame.draw.polygon(s, sand, [(34, 20), (46, 14), (58, 22), (62, 30), (52, 34), (36, 34)])   # Kopf + Schnauze
+    pygame.draw.polygon(s, dark, [(34, 20), (46, 14), (58, 22), (62, 30), (52, 34), (36, 34)], 2)
+    pygame.draw.polygon(s, sand, [(35, 18), (33, 3), (43, 13)])
+    pygame.draw.polygon(s, dark, [(35, 18), (33, 3), (43, 13)], 2)
+    pygame.draw.polygon(s, sand, [(43, 14), (49, 2), (52, 16)])
+    pygame.draw.polygon(s, dark, [(43, 14), (49, 2), (52, 16)], 2)
+    pygame.draw.circle(s, (255, 250, 220), (47, 23), 3)
+    pygame.draw.circle(s, (60, 36, 16), (48, 23), 2)
+    pygame.draw.circle(s, (60, 36, 16), (61, 28), 2)
+    pygame.draw.polygon(s, sand, [(44, 40), (58, 44), (60, 52), (47, 52)])      # Pfote vorne
+    pygame.draw.polygon(s, dark, [(44, 40), (58, 44), (60, 52), (47, 52)], 2)
+    for i in range(14):                                                    # wirbelnde Sandkoerner
+        a = i * 0.9 + t * 0.003
+        gx = 35 + math.cos(a) * (24 + (i % 3) * 3)
+        gy = 42 + math.sin(a * 1.3) * (28 + (i % 2) * 3)
+        if 0 <= gx < 70 and 0 <= gy < 80:
+            pygame.draw.circle(s, lite if i % 2 else dark, (int(gx), int(gy)), 2)
+
+
+def _stand_chariot(s, t):
+    """SILVER CHARIOT (Polnareff): silberner Ritter mit Rapier."""
+    ag, ag2, ag3 = (208, 218, 234), (132, 150, 184), (246, 250, 255)
+    blue, red = (96, 156, 245), (232, 60, 96)
+    wob = int(math.sin(t * 0.012) * 2)
+    for x in (28, 38):                                                     # Beine / Beinschienen
+        pygame.draw.rect(s, ag, (x, 56, 8, 18))
+        pygame.draw.rect(s, ag2, (x, 56, 8, 18), 2)
+        pygame.draw.rect(s, ag3, (x - 1, 64, 10, 4))
+    pygame.draw.polygon(s, ag, [(23, 32), (51, 32), (46, 58), (28, 58)])   # Brustpanzer
+    pygame.draw.polygon(s, ag2, [(23, 32), (51, 32), (46, 58), (28, 58)], 2)
+    pygame.draw.line(s, ag2, (37, 34), (37, 57), 2)
+    pygame.draw.line(s, ag2, (27, 46), (47, 46), 1)
+    for x in (24, 50):                                                     # Schulterplatten
+        pygame.draw.circle(s, ag, (x, 36), 7)
+        pygame.draw.circle(s, ag2, (x, 36), 7, 2)
+    pygame.draw.polygon(s, red, [(30, 14), (22, 4 + wob), (12, 8 + wob), (19, 14), (9, 18 + wob), (24, 20)])   # Federbusch
+    pygame.draw.circle(s, ag, (37, 22), 10)                                # Helm
+    pygame.draw.circle(s, ag2, (37, 22), 10, 2)
+    pygame.draw.rect(s, (28, 36, 70), (36, 19, 14, 5))                     # Visier
+    pygame.draw.rect(s, blue, (40, 20, 9, 2))
+    pygame.draw.line(s, ag2, (37, 12), (37, 18), 2)
+    pygame.draw.line(s, ag, (47, 40), (56, 41), 6)                         # Schwertarm
+    pygame.draw.circle(s, ag3, (57, 41), 4)
+    pygame.draw.line(s, (240, 244, 252), (58, 41), (69, 34), 2)            # Rapier
+    pygame.draw.line(s, (255, 215, 0), (56, 36), (58, 47), 3)              # Parierstange
+
+
+def _stand_hierophant(s, t):
+    """HIEROPHANT GREEN (Kakyoin): gruener Stand mit Smaragden."""
+    g, g2, g3 = (84, 204, 114), (30, 120, 70), (176, 255, 196)
+    pink = (255, 150, 190)
+    sw = math.sin(t * 0.006)
+    pts = [(24, 58), (14, 52 + sw * 4), (8, 40), (13, 28 + sw * 3), (6, 18)]          # Tentakel / Fangarm hinten
+    _vine(s, pts, 5, 2, g, g2)
+    for x in (28, 38):
+        pygame.draw.rect(s, g, (x, 56, 8, 18))
+        pygame.draw.rect(s, g2, (x, 56, 8, 18), 2)
+        pygame.draw.line(s, g2, (x, 62), (x + 8, 62), 2)
+        pygame.draw.line(s, g2, (x, 68), (x + 8, 68), 2)
+    pygame.draw.polygon(s, g, [(24, 32), (50, 32), (45, 58), (29, 58)])
+    for y in range(36, 58, 6):                                             # Streifenmuster
+        pygame.draw.line(s, g2, (25 + (y - 32) // 6, y), (49 - (y - 32) // 6, y), 2)
+    pygame.draw.polygon(s, g2, [(24, 32), (50, 32), (45, 58), (29, 58)], 2)
+    pygame.draw.polygon(s, pink, [(37, 38), (42, 44), (37, 50), (32, 44)])   # Smaragd-Juwel
+    pygame.draw.polygon(s, (255, 230, 240), [(37, 40), (39, 44), (37, 47), (35, 44)])
+    pygame.draw.circle(s, g, (37, 22), 10)                                 # Kopf / Helm
+    pygame.draw.circle(s, g2, (37, 22), 10, 2)
+    pygame.draw.polygon(s, g2, [(28, 18), (24, 10), (31, 14)])
+    pygame.draw.rect(s, (24, 50, 36), (37, 19, 13, 5))
+    pygame.draw.circle(s, (255, 215, 0), (41, 21), 1)
+    pygame.draw.circle(s, (255, 215, 0), (46, 21), 1)
+    pygame.draw.circle(s, g, (24, 37), 6)
+    pygame.draw.line(s, g, (46, 38), (58, 40), 6)                          # Arm vorne
+    pygame.draw.circle(s, g3, (60, 40), 4)
+    for k in range(3):                                                     # kreisende Smaragd-Splitter
+        a = t * 0.005 + k * 2.1
+        px_, py_ = 36 + math.cos(a) * 30, 40 + math.sin(a) * 30
+        if 3 <= px_ < 67 and 3 <= py_ < 77:
+            pygame.draw.polygon(s, g3, [(px_, py_ - 3), (px_ + 3, py_), (px_, py_ + 3), (px_ - 3, py_)])
+
+
+def _stand_magician(s, t):
+    """MAGICIAN'S RED (Avdol): roter Vogel-Stand mit Flammen."""
+    red, red2 = (232, 62, 44), (150, 26, 28)
+    beak, fl1, fl2 = (255, 214, 70), (255, 150, 40), (255, 220, 90)
+    for i, (fx, fy) in enumerate(((20, 44), (14, 30), (22, 18), (12, 54))):             # Flammen hinten
+        h = 12 + int(math.sin(t * 0.02 + i * 1.7) * 4)
+        pygame.draw.polygon(s, fl1, [(fx - 5, fy + 6), (fx + 5, fy + 6), (fx + 1, fy - h)])
+        pygame.draw.polygon(s, fl2, [(fx - 2, fy + 6), (fx + 2, fy + 6), (fx, fy - h // 2)])
+    for x in (28, 39):
+        pygame.draw.rect(s, red, (x, 56, 9, 18))
+        pygame.draw.rect(s, red2, (x, 56, 9, 18), 2)
+    pygame.draw.polygon(s, red, [(22, 32), (52, 32), (46, 58), (28, 58)])  # breiter Oberkoerper
+    pygame.draw.polygon(s, red2, [(22, 32), (52, 32), (46, 58), (28, 58)], 2)
+    pygame.draw.line(s, red2, (37, 36), (37, 56), 2)
+    for y in (42, 48, 54):
+        pygame.draw.line(s, red2, (30, y), (44, y), 1)
+    pygame.draw.circle(s, red, (23, 37), 7)
+    pygame.draw.circle(s, red2, (23, 37), 7, 2)
+    pygame.draw.polygon(s, red, [(30, 14), (26, 4), (36, 11)])             # Federkamm
+    pygame.draw.polygon(s, red2, [(30, 14), (26, 4), (36, 11)], 2)
+    pygame.draw.circle(s, red, (38, 21), 10)                               # Vogelkopf
+    pygame.draw.circle(s, red2, (38, 21), 10, 2)
+    pygame.draw.polygon(s, beak, [(45, 18), (64, 25), (45, 28)])           # Schnabel
+    pygame.draw.line(s, (170, 120, 20), (46, 23), (62, 25), 1)
+    pygame.draw.circle(s, (255, 240, 160), (42, 18), 3)
+    pygame.draw.circle(s, (40, 10, 10), (43, 18), 1)
+    pygame.draw.line(s, red, (46, 38), (58, 40), 7)
+    pygame.draw.circle(s, red, (60, 40), 5)
+    pygame.draw.circle(s, (255, 215, 0), (55, 40), 4, 2)                   # Armreif
+    fb = int(math.sin(t * 0.016) * 2)                                      # kleiner Feuerball an der Faust
+    pygame.draw.circle(s, fl1, (66, 38 + fb), 4)
+    pygame.draw.circle(s, fl2, (66, 38 + fb), 2)
+
+
+def _stand_hermit(s, t):
+    """HERMIT PURPLE (Joseph): Dornenranken."""
+    p, p2, p3, spark = (152, 72, 212), (82, 36, 130), (214, 164, 255), (255, 232, 96)
+    sw = math.sin(t * 0.007)
+    main = [(10, 72), (18, 62 + sw * 2), (24, 52), (34, 46), (44, 42 - sw * 2), (54, 36), (64, 30 + sw * 3)]
+    _vine(s, main, 13, 5, p, p2)
+    _vine(s, [(18, 74), (30, 66), (28, 56 + sw * 2), (22, 46), (26, 36 - sw * 2), (36, 30)], 9, 4, p, p2)
+    _vine(s, [(30, 70), (42, 62), (50, 56 + sw * 2), (60, 58), (66, 66)], 8, 3, p, p2)
+    _vine(s, [(22, 40), (16, 32), (18, 22 + sw * 2), (28, 14), (38, 12)], 8, 3, p, p2)
+    for (tx, ty, d) in ((22, 54, -1), (32, 47, -1), (44, 43, -1), (54, 37, -1), (28, 62, 1), (36, 28, -1), (18, 24, -1), (50, 57, 1)):
+        pygame.draw.polygon(s, p3, [(tx - 2, ty), (tx + 2, ty), (tx, ty + 6 * d)])
+    pygame.draw.circle(s, p3, (65, 30 + int(sw * 3)), 6)                   # Knospe an der Spitze
+    pygame.draw.circle(s, p, (65, 30 + int(sw * 3)), 6, 2)
+    pygame.draw.circle(s, spark, (65, 30 + int(sw * 3)), 3)
+    pygame.draw.circle(s, p3, (38, 12), 4)
+    for k in range(4):                                                     # Hamon-Funken
+        a = t * 0.01 + k * 1.6
+        sx_, sy_ = 62 + math.cos(a) * 6, 30 + math.sin(a) * 6
+        pygame.draw.circle(s, spark, (int(sx_), int(sy_)), 1)
+
+
+_STAND_DRAW = {
+    "iggy": _stand_fool, "polnareff": _stand_chariot, "kakyoin": _stand_hierophant,
+    "avdol": _stand_magician, "joseph": _stand_hermit,
+}
+
+
+def build_partner_stand(pid, t):
+    """Stand-Koerper (deckend gezeichnet; die Transparenz setzt draw_player_stand)."""
+    body = pygame.Surface((70, 80), pygame.SRCALPHA)
+    _STAND_DRAW.get(pid, _stand_chariot)(body, t)
+    return body
+
+
+def draw_partner_showcase(surface, pid, cx, foot_y, facing=1, pose="walk", idx=0, scale=1):
+    """Fuer Menues: Partner-Figur samt Stand frei auf den Bildschirm zeichnen (cx = Mitte, foot_y = Fusslinie)."""
+    if pid not in _CHAR_STYLE:
+        pid = "polnareff"
+    st_surf = pygame.Surface((70, 80), pygame.SRCALPHA)
+    pygame.draw.ellipse(st_surf, (26, 12, 50, 95), (8, 6, 54, 68))
+    pygame.draw.ellipse(st_surf, stand_fx(pid)[0] + (130,), (8, 6, 54, 68), 2)
+    body = build_partner_stand(pid, pygame.time.get_ticks())
+    body.fill((255, 255, 255, 185), special_flags=pygame.BLEND_RGBA_MULT)
+    st_surf.blit(body, (0, 0))
+    if facing < 0:
+        st_surf = pygame.transform.flip(st_surf, True, False)
+    frame = _get_char_frame(pid, pose, idx, False, facing < 0)
+    if scale != 1:
+        st_surf = pygame.transform.scale(st_surf, (70 * scale, 80 * scale))
+        frame = pygame.transform.scale(frame, (CHAR_W * scale, CHAR_H * scale))
+    bob = int(math.sin(pygame.time.get_ticks() * 0.008) * 5 * scale)           # Stand schwebt wie im Spiel
+    sx = cx - facing * 38 * scale
+    sy = foot_y - 44 * scale + bob
+    surface.blit(st_surf, (sx - 35 * scale, sy - 40 * scale))
+    surface.blit(frame, (cx - CHAR_CX * scale, foot_y - CHAR_FOOT * scale))
+
+
 def draw_player_stand(surface, state, cam_x, ox, oy):
     sx = int(state["stand_pos"][0] - cam_x) + ox
     sy = int(state["stand_pos"][1] + math.sin(pygame.time.get_ticks() * 0.008) * 5) + oy
     facing = state["facing"]
     partner = active_partner(state)
+    st_col, st_acc, st_lite = stand_fx(state["partner"])      # Farben des jeweiligen Stands
 
     stand_surf = pygame.Surface((70, 80), pygame.SRCALPHA)
     active = state["barrage_active"] or state["star_finger_timer"] > 0 or state["blocking"] or state["heavy_charging"] or state["heavy_release_timer"] > 0
-    alpha = 225 if active else 145
+    alpha = 240 if active else 185
 
     if state["heavy_charging"] or state["heavy_release_timer"] > 0:
         aura_col = (255, 80, 30, 125) if partner == "avdol" else (255, 145, 40, 115)
     elif state["ult_charge"] >= 100:
         aura_col = (0, 220, 255, 95)
     else:
-        aura_col = (155, 89, 182, 70)
+        aura_col = (26, 12, 50, 95)      # dunkler Halo -> Stand davor bleibt gut lesbar
 
     pygame.draw.ellipse(stand_surf, aura_col, (8, 6, 54, 68))
-    hair = [(20, 22), (16, 10), (26, 4), (35, 2), (44, 4), (54, 10), (50, 22)]
-    pygame.draw.polygon(stand_surf, (30, 25, 50, alpha), hair)
-    pygame.draw.circle(stand_surf, (185, 145, 235, alpha), (35, 24), 12)
-    pygame.draw.rect(stand_surf, (255, 215, 0, alpha), (23, 15, 24, 4))
-    eye_off = 3 * facing
-    pygame.draw.circle(stand_surf, (255, 255, 255, alpha), (32 + eye_off, 23), 2)
-    pygame.draw.circle(stand_surf, (255, 255, 255, alpha), (39 + eye_off, 23), 2)
-    pygame.draw.polygon(stand_surf, (138, 43, 226, alpha), [(21, 36), (49, 36), (43, 66), (27, 66)])
-    pygame.draw.circle(stand_surf, (255, 215, 0, alpha), (19, 39), 7)
-    pygame.draw.circle(stand_surf, (255, 215, 0, alpha), (51, 39), 7)
-    pygame.draw.rect(stand_surf, (220, 60, 120, alpha), (25, 34, 20, 5))
+    ring_col = (st_col + (130,)) if aura_col[3] == 95 else (aura_col[0], aura_col[1], aura_col[2], 200)
+    pygame.draw.ellipse(stand_surf, ring_col, (8, 6, 54, 68), 2)
+    body = build_partner_stand(state["partner"], pygame.time.get_ticks())
+    body.fill((255, 255, 255, alpha), special_flags=pygame.BLEND_RGBA_MULT)   # gleichmaessig durchscheinend
+    stand_surf.blit(body, (0, 0))
+    if facing < 0:
+        stand_surf = pygame.transform.flip(stand_surf, True, False)
     surface.blit(stand_surf, (sx - 35, sy - 40))
 
     # Barrage fists (+ Polnareff Silver Chariot Rapier thrusts!)
@@ -1150,9 +2164,9 @@ def draw_player_stand(surface, state, cam_x, ox, oy):
         for _ in range(4):
             fx = sx + facing * random.randint(25, 95 if partner == "polnareff" else 78)
             fy = sy + random.randint(-24, 20)
-            pygame.draw.line(surface, (210, 170, 255), (fx - facing * 22, fy), (fx, fy), 3)
-            pygame.draw.circle(surface, SP_PURPLE, (fx, fy), 8)
-            pygame.draw.circle(surface, GOLD, (fx, fy), 8, 2)
+            pygame.draw.line(surface, st_lite, (fx - facing * 22, fy), (fx, fy), 3)
+            pygame.draw.circle(surface, st_col, (fx, fy), 8)
+            pygame.draw.circle(surface, st_acc, (fx, fy), 8, 2)
         if partner == "polnareff":
             for _ in range(3):
                 ry = sy + random.randint(-22, 18)
@@ -1181,7 +2195,7 @@ def draw_player_stand(surface, state, cam_x, ox, oy):
             pygame.draw.line(surface, GOLD, start_p, end_p, 3)
             surface.blit(sfx_font.render("HAMON WHIP!", True, GOLD), (sx - 30, sy - 55))
         else:
-            pygame.draw.line(surface, SP_PURPLE, start_p, end_p, 10)
+            pygame.draw.line(surface, st_col, start_p, end_p, 10)
             pygame.draw.line(surface, GOLD, start_p, end_p, 4)
             surface.blit(sfx_font.render("STAR FINGER!", True, GOLD), (sx - 30, sy - 55))
 
@@ -1211,13 +2225,13 @@ def draw_player_stand(surface, state, cam_x, ox, oy):
             )
             start_ang = -0.35 if edir == 1 else math.pi - 0.85
             end_ang = 1.25 if edir == 1 else math.pi + 0.45
-            pygame.draw.arc(surface, SP_PURPLE, arc_rect, start_ang, end_ang, 12)
+            pygame.draw.arc(surface, st_col, arc_rect, start_ang, end_ang, 12)
             pygame.draw.arc(surface, GOLD, arc_rect, start_ang, end_ang, 6)
             pygame.draw.arc(surface, WHITE, arc_rect, start_ang, end_ang, 2)
             # Stand fist slamming past head height
             fx = hx + edir * int(10 + prog * 28)
             fy = hy - int(prog * 8)
-            pygame.draw.circle(surface, SP_PURPLE, (fx, fy), 15)
+            pygame.draw.circle(surface, st_col, (fx, fy), 15)
             pygame.draw.circle(surface, GOLD, (fx, fy), 15, 3)
             # Impact starburst & shockwave rings at enemy head
             if t >= 7:
@@ -2679,21 +3693,10 @@ def run_game(match_time, partner_id):
         ox = random.randint(-state["shake_mag"], state["shake_mag"]) if state["shake_timer"] > 0 else 0
         oy = random.randint(-state["shake_mag"], state["shake_mag"]) if state["shake_timer"] > 0 else 0
 
-        if state["in_mirror_dim"]:
-            screen.fill(MIRROR_BG)
-        elif state["time_stop_timer"] > 0:
-            screen.fill(TIME_STOP_BG)
-        else:
-            screen.fill(LIGHT_BLUE)
-
-        if not state["in_mirror_dim"]:
-            for i in range(6):
-                cloud_x = (i * 220 - int(cam_x * 0.3)) % (WIDTH + 220) - 110 + ox
-                pygame.draw.ellipse(screen, (235, 245, 255), (cloud_x, 115 + (i % 3) * 45 + oy, 90, 32))
-
-        ground_col = (70, 45, 95) if state["in_mirror_dim"] else GREEN
-        pygame.draw.rect(screen, ground_col, (0, GROUND_Y + oy, WIDTH, GROUND_HEIGHT + 20))
-        pygame.draw.line(screen, MIRROR_SILVER if state["in_mirror_dim"] else DARK_GREEN, (0, GROUND_Y + oy), (WIDTH, GROUND_Y + oy), 4)
+        # JoJo-Welt: Himmel + Parallax + Boden (nur Optik, Hitboxen unveraendert)
+        world_mode = THEME_MIRROR if state["in_mirror_dim"] else (THEME_STOP if state["time_stop_timer"] > 0 else THEME_DAY)
+        draw_world_background(screen, cam_x, world_mode)
+        draw_world_ground(screen, cam_x, world_mode, ox, oy)
 
         for iz in state["ice_zones"]:
             pygame.draw.rect(screen, ICE_CYAN, iz["rect"].move(-int(cam_x) + ox, oy))
@@ -2715,8 +3718,7 @@ def run_game(match_time, partner_id):
             for plat in state["platforms"]:
                 pr = plat.move(-int(cam_x) + ox, oy)
                 if pr.right > 0 and pr.left < WIDTH:
-                    pygame.draw.rect(screen, BROWN, pr, border_radius=4)
-                    pygame.draw.rect(screen, BLACK, pr, 2, border_radius=4)
+                    draw_world_platform(screen, pr, THEME_STOP if state["time_stop_timer"] > 0 else THEME_DAY)
             if state["mirror_portal"] is not None:
                 mp = state["mirror_portal"].move(-int(cam_x) + ox, oy)
                 pygame.draw.rect(screen, MIRROR_SILVER, mp, border_radius=8)
@@ -2778,7 +3780,7 @@ def run_game(match_time, partner_id):
         for dt_item in state["dash_trails"][:]:
             dx, dy, dw, dh, d_timer = dt_item
             tr_surf = pygame.Surface((dw, dh), pygame.SRCALPHA)
-            tr_surf.fill((138, 43, 226, int(14 * d_timer)))
+            tr_surf.fill(stand_fx(state["partner"])[0] + (int(14 * d_timer),))
             screen.blit(tr_surf, (int(dx - cam_x) + ox, int(dy) + oy))
             dt_item[4] -= 1
             if dt_item[4] <= 0:
@@ -2787,13 +3789,7 @@ def run_game(match_time, partner_id):
         player_screen = state["player"].move(-int(cam_x) + ox, oy)
         blink_skip = state["invincible_timer"] > 0 and (state["invincible_timer"] // 5) % 2 == 0
         if not blink_skip:
-            p_col = (160, 70, 70) if state["stagger_timer"] > 0 else (SF_GRAY if state["metal_timer"] > 0 else (ENIGMA_PAPER if state["paper_timer"] > 0 else RED))
-            pygame.draw.rect(screen, p_col, player_screen)
-            b_col = ARMOR_ORANGE if (state["heavy_charging"] or state["heavy_release_timer"] > 0) else BLACK
-            pygame.draw.rect(screen, b_col, player_screen, 3 if b_col == ARMOR_ORANGE else 2)
-            eye_x = player_screen.centerx + state["facing"] * (3 if state["paper_timer"] > 0 else 8)
-            pygame.draw.circle(screen, WHITE, (eye_x, player_screen.top + 18), 5)
-            pygame.draw.circle(screen, BLACK, (eye_x + state["facing"] * 2, player_screen.top + 18), 2)
+            draw_partner_character(screen, state, player_screen)
 
         for reaper in state["reapers"]:
             rr = reaper["rect"].move(-int(cam_x) + ox, oy)
@@ -2832,7 +3828,7 @@ def run_game(match_time, partner_id):
                 state["slash_line"] = None
 
         # --- HUD ---
-        text_color = WHITE if (state["time_stop_timer"] > 0 or state["in_mirror_dim"]) else BLACK
+        text_color = WHITE   # Himmel ist jetzt immer dunkel/bunt -> HUD-Schrift immer weiss
         diff_lvl = get_difficulty_level(state["saved_world_pos"][0] if state["in_mirror_dim"] else state["player"].x)
 
         for h in range(state["max_hp"]):

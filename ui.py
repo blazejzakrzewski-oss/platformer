@@ -130,9 +130,26 @@ def get_player_name():
 
 # ---------- Main menu (animowane tło) ----------
 
+_MENU_PANEL = None
+
+
+def _get_menu_panel():
+    """Dunkle, halbtransparente Tafel hinter den Menuepunkten (bessere Lesbarkeit)."""
+    global _MENU_PANEL
+    if _MENU_PANEL is None:
+        w, h = 400, 196
+        _MENU_PANEL = pygame.Surface((w, h), pygame.SRCALPHA)
+        pygame.draw.rect(_MENU_PANEL, (18, 8, 40, 125), (0, 0, w, h), border_radius=18)
+        pygame.draw.rect(_MENU_PANEL, (255, 215, 0, 110), (0, 0, w, h), 2, border_radius=18)
+    return _MENU_PANEL
+
+
 def draw_menu(selected):
-    screen.fill(DARK_BG)
     t = pygame.time.get_ticks() * 0.001
+
+    # Hintergrund: Kairo im Abendrot - dieselbe Welt wie im Spiel, scrollt langsam
+    cam_x = t * 40
+    game.draw_world_background(screen, cam_x, game.THEME_DAY)
 
     # Obracające się, lewitujące monety
     for i in range(14):
@@ -156,38 +173,46 @@ def draw_menu(selected):
         q = small_font.render("?", True, GOLD)
         screen.blit(q, (sx - q.get_width() // 2, sy + dy - q.get_height() // 2))
 
-    # Pasek ziemi
-    ground_y = HEIGHT - 48
-    pygame.draw.rect(screen, DARK_GREEN, (0, ground_y, WIDTH, 48))
-    pygame.draw.rect(screen, GREEN,      (0, ground_y, WIDTH, 6))
+    # Boden (gleicher Sandstein-Boden wie im Spiel)
+    game.draw_world_ground(screen, cam_x, game.THEME_DAY)
 
-    # Spacerujący bohater
-    span = WIDTH + 120
-    walk = (t * 130) % span
-    if int(t * 0.45) % 2 == 0:
-        px, facing = int(walk) - 60, 1
-    else:
-        px, facing = WIDTH - int(walk) + 60, -1
-    px = max(10, min(WIDTH - 40, px))
-
-    bob = int(abs(math.sin(t * 10)) * 3)
-    py  = ground_y - 44 - bob
-    pygame.draw.rect(screen, RED, (px, py, 30, 44))
-    ex = px + 15 + facing * 5
-    pygame.draw.circle(screen, WHITE, (ex, py + 14), 5)
-    pygame.draw.circle(screen, BLACK, (ex + facing * 2, py + 14), 2)
+    # Held-Parade: pro Durchlauf laeuft ein anderer Partner samt Stand ueber den Boden
+    PASS = 9.0                                   # Sekunden pro Durchlauf
+    n = int(t // PASS)
+    tp = t - n * PASS
+    pid = game.PARTNERS[n % len(game.PARTNERS)][0]
+    hx = int(-90 + (tp / PASS) * (WIDTH + 180))
+    foot_y = game.GROUND_Y
+    pose, idx, lift = "walk", int(t * 10) % 4, 0
+    for js in (1.45, 6.9):                       # zwei Spruenge (am Rand, nicht hinter dem Menue)
+        dj = tp - js
+        if 0 <= dj < 0.9:
+            ph = dj / 0.9
+            lift = int(math.sin(math.pi * ph) * 100)
+            pose, idx = ("jump" if ph < 0.5 else "fall"), 0
+    sh_w = max(36, 100 - lift // 2)              # Schatten wird beim Sprung kleiner
+    shadow = pygame.Surface((sh_w, 12), pygame.SRCALPHA)
+    pygame.draw.ellipse(shadow, (20, 8, 36, 120), (0, 0, sh_w, 12))
+    screen.blit(shadow, (hx - sh_w // 2, foot_y - 5))
+    game.draw_partner_showcase(screen, pid, hx, foot_y - lift, 1, pose, idx, 2)
 
     # Tytuł z pulsem
     pulse = 1.0 + 0.035 * math.sin(t * 2.8)
     title = big_font.render("STAND COINS", True, GOLD)
     tw, th = int(title.get_width() * pulse), int(title.get_height() * pulse)
     title_s = pygame.transform.scale(title, (tw, th))
+    title_sh = pygame.transform.scale(big_font.render("STAND COINS", True, (30, 10, 56)), (tw, th))
+    screen.blit(title_sh, (WIDTH // 2 - tw // 2 + 4, 59))
     screen.blit(title_s, (WIDTH // 2 - tw // 2, 55))
 
     subtitle = small_font.render("Stardust Crusaders Combat Edition", True, WHITE)
+    sub_sh = small_font.render("Stardust Crusaders Combat Edition", True, (30, 10, 56))
+    screen.blit(sub_sh, (WIDTH // 2 - subtitle.get_width() // 2 + 2, 172))
     screen.blit(subtitle, (WIDTH // 2 - subtitle.get_width() // 2, 170))
 
     # Opcje menu
+    panel = _get_menu_panel()
+    screen.blit(panel, (WIDTH // 2 - panel.get_width() // 2, 270))
     options = ["Start Game", "How to play", "Exit"]
     for i, opt in enumerate(options):
         y = 290 + i * 62
